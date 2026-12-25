@@ -1,0 +1,11 @@
+#pragma once
+#include <stdint.h>
+bool lair_camera_free(void);                       /* our camera is in charge: the right stick and the mouse are its own */
+void lair_camera_recentre(void);
+unsigned long long lair_ms(void);                      /* a clock that runs with the flight: a frame counts for no more than 100 ms, however long the game stalls */
+float lair_camera_brake(void);                       /* locked on: how much the dragon brakes by itself */
+bool lair_camera_steer(float* turn, float* pitch); /* mouse flight: the push of the stick that brings the dragon to where the player looks */
+bool lair_camera_steers(void);
+bool lair_camera_view(float at[3], float ahead[3]);  /* the view of the last frame, while it is ours */
+uint32_t lair_flight_controller(void);             /* the player's, 0 when not in flight */
+void lair_flight_seen(uint32_t controller);        /* flight.cpp: the player's flight controller steered this frame */

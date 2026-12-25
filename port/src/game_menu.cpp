@@ -1,0 +1,139 @@
+/* The port's entries in the game's own menus.
+ *
+ * Every menu of the game is a graph of nodes loaded from its archive (Pause, Options, Main ...): a definition of typed
+ * nodes with named variables, from which the menu system builds its objects. Before it does, this file links a few nodes
+ * of its own into the definition: a button made from the game's button template, so it looks, moves and sounds like its
+ * neighbours. Pressing it runs the game's "push a menu" behaviour with a menu name that only this file knows. */
+#include "lair.h"
+#include "ui.h"
+#include "settings.h"
+#include "nodes.h"
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <string>
+
+void func_0064ADC4_lifted(ppu_context* ctx);       /* (graph, name, root, copy) build a graph from its definition */
+void func_00712774_lifted(ppu_context* ctx);       /* the behaviour that pushes or pops a menu */
+void func_0068ACE8_lifted(ppu_context* ctx);       /* (texts, name) -> entry {char* name, u16* text, f32 scale, u32 flags, u32 line} */
+void func_0044C134(ppu_context* ctx);              /* operator new */
+
+enum { BLOCK = 0x1000, MENUS = 4 };
+static NodePool s_pool[MENUS]; static NodePool* P;
+
+uint32_t lair_guest_new(ppu_context* ctx, uint32_t size)
+{
+    GuestCall c(ctx); c.gpr[3] = size; c.gpr[1] -= 0x200; func_0044C134(&c); return (uint32_t)c.gpr[3];
+}
+
+/* A button like `like`, opening `menu`, with the text `text` (see the text hook below). */
+static uint32_t button_like(uint32_t like, const char* name, const char* text, const char* menu)
+{
+    const uint32_t words = node_sibling(g_r32(like + 0xC), "igui_ElementText");
+    uint32_t stack = 0; for (uint32_t c = g_r32(like + 0xC); c; c = g_r32(c + 8)) if (g_is(g_r32(c + 4), "Action: OnSelect")) stack = c;
+    const uint32_t tv = words ? node_var(words, "TextEntry") : 0;
+    if (!stack || !tv) return 0;
+    const uint32_t push = P->node(P->text("igui_Behavior_UI_MenuPushPop"), P->text("Bvr: PC"), 0, P->var("menuName", 6, P->text(menu), P->var("screenName", 3, P->text("PC"))));
+    const uint32_t on = P->node(g_r32(stack), g_r32(stack + 4), push, g_r32(stack + 0x10));
+    const uint32_t label = P->node(g_r32(words), P->text("Txt: PC"), 0, P->var("TextEntry", vm_base[tv + 8], P->text((std::string(text) + "@" + g_str(g_r32(tv + 0xC))).c_str())));
+    /* what the neighbour does when it gets the focus (its arrows and prompts) */
+    uint32_t focus = 0; for (uint32_t c = g_r32(like + 0xC); c; c = g_r32(c + 8)) if (g_is(g_r32(c + 4), "Action: OnFocus")) focus = P->node(g_r32(c), g_r32(c + 4), g_r32(c + 0xC), g_r32(c + 0x10));
+    if (!on || !label) return 0;
+    g_w32(label + 8, focus ? focus : on); if (focus) g_w32(focus + 8, on);
+    /* its variables without a position or "start here": the column places it */
+    uint32_t vars = 0;
+    for (uint32_t v = g_r32(like + 0x10); v; v = g_r32(v)) {
+        const char* n = g_str(g_r32(v + 4)); if (strstr(n, "Position.x") || strstr(n, "Position.y") || !strcmp(n, "DefaultToThisButton")) continue;
+        const uint32_t k = P->put(0x10); if (!k) return 0; memcpy(vm_base + k, vm_base + v, 0x10); g_w32(k, vars); vars = k;
+    }
+    return P->node(g_r32(like), P->text(name), label, vars);
+}
+
+/* "Skip Logos": the menu that plays the film with the THX and studio logos no longer starts it and does not wait for its
+ * end. It still waits for the game to have copied what the main menu needs, and then opens that. */
+static void skip_logos(uint32_t top)
+{
+    uint32_t before = 0, stack = 0; const uint32_t play = node_find(top, "Bvr: Play THX video", &before, &stack), end = node_find(top, "Bvr: If GameValue: Video Reached End >= 1.0");
+    const uint32_t value = end ? node_var(end, "Value") : 0; if (!play || !value) return;
+    if (before) g_w32(before + 8, g_r32(play + 8)); else g_w32(stack + 0xC, g_r32(play + 8));
+    g_wf(value + 0xC, 0); fprintf(stderr, "[menu] MainIntro: film skipped\n");
+}
+
+static void patch(ppu_context* ctx, const char* name, uint32_t root)
+{
+    static const char* const menus[MENUS] = { "Pause", "PauseOptions", "Options", "Main" };
+    int m = 0; std::string n(name); if (const size_t dot = n.find('.'); dot != std::string::npos) n.resize(dot);
+    if (root && lair_set[S_SKIP_INTRO] && !_stricmp(n.c_str(), "MainIntro")) skip_logos(g_r32(root + 0x84));
+    if (root) lair_prompt_layout(ctx, n.c_str(), g_r32(root + 0x84));
+    while (m < MENUS && _stricmp(n.c_str(), menus[m])) m++;
+    if (m == MENUS || !root || node_find(g_r32(root + 0x84), "Btn: PC Settings") || node_find(g_r32(root + 0x84), "Btn: Quit")) return;
+    P = &s_pool[m]; if (!P->begin(ctx, BLOCK)) return;
+    const uint32_t top = g_r32(root + 0x84); bool ok = false;
+    if (m == 0) {                                                               /* the rows stack upwards from the first */
+        const uint32_t first = node_find(top, "Btn: abort mission"), like = node_find(top, "Btn: options");
+        if (first && like) { const uint32_t b = button_like(like, "Btn: PC Settings", "lair/pc_settings", "LairPC"); node_after(first, b); ok = b != 0;
+            if (const uint32_t y = node_var(first, "igui_CommonElement.Position.y")) if (ok) g_wf(y + 0xC, g_rf(y + 0xC) - .05f); }
+    } else if (m == 3) {                                                        /* the PlayStation network entry has nothing behind it */
+        const uint32_t online = node_find(top, "Btn: Sony Online");
+        if (online) {
+            const uint32_t like = node_find(top, "Btn: Options"), b = like ? button_like(like, "Btn: Quit", "lair/quit", "LairQuit") : 0;
+            if (b) { g_w32(online + 4, g_r32(b + 4)); g_w32(online + 0xC, g_r32(b + 0xC)); ok = true; }
+        }
+    } else {
+        const uint32_t reset = node_find(top, "Btn: Reset");
+        if (reset) { const uint32_t b = button_like(reset, "Btn: PC Settings", "lair/pc_settings", "LairPC"); node_after(reset, b); ok = b != 0; }
+        if (const uint32_t music = node_find(top, "Btn: Music Slider")) if (const uint32_t y = node_var(music, "igui_CommonElement.Position.y")) if (ok) g_wf(y + 0xC, g_rf(y + 0xC) + .06f);
+    }
+    fprintf(stderr, "[menu] %s: %s (%u bytes)\n", menus[m], ok ? "own entry added" : "not as expected, left alone", P->at - (P->end - BLOCK));
+}
+
+void func_0064ADC4(ppu_context* ctx)
+{
+    patch(ctx, g_str((uint32_t)ctx->gpr[4]), (uint32_t)ctx->gpr[5]);
+    func_0064ADC4_lifted(ctx);
+}
+
+/* Behaviour: +44 done, +50 variables {char* menu, char* screen, u8 pop}. */
+void func_00712774(ppu_context* ctx)
+{
+    const uint32_t self = (uint32_t)ctx->gpr[3], v = g_r32(self + 0x50); const char* menu = v ? g_str(g_r32(v)) : "";
+    if (!strncmp(menu, "Lair", 4)) {
+        vm_base[self + 0x44] = 1;
+        if (!strcmp(menu, "LairQuit")) lair_quit_question(); else lair_pc_menu(true);
+        return;
+    }
+    func_00712774_lifted(ctx);
+}
+
+/* --- texts ------------------------------------------------------------------------------- */
+
+/* "lair/<which>@<the game's text it stands next to>": the neighbour's entry (its alignment) with the port's words. */
+static uint32_t own_text(ppu_context* ctx, const char* name)
+{
+    static struct { std::string name; uint32_t ea; } made[16]; static int n;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lock);
+    for (int i = 0; i < n; i++) if (made[i].name == name) { const uint32_t e = made[i].ea; ReleaseSRWLockExclusive(&lock); return e; }
+    ReleaseSRWLockExclusive(&lock);
+    const char* at = strchr(name, '@'); if (!at || n == 16) return 0;
+    const char* words = !strncmp(name, "lair/quit", 9) ? "QUIT TO WINDOWS" : "PC SETTINGS";
+    const uint32_t len = (uint32_t)strlen(words), mem = lair_guest_new(ctx, 0x20 + 2 * len + 2 + (uint32_t)strlen(name) + 1); if (!mem) return 0;
+    GuestCall c(ctx); c.gpr[1] -= 0x200;
+    const uint32_t near_name = lair_guest_new(ctx, (uint32_t)strlen(at) + 1); if (!near_name) return 0;
+    strcpy((char*)vm_base + near_name, at + 1); c.gpr[4] = near_name; func_0068ACE8_lifted(&c);
+    const uint32_t like = (uint32_t)c.gpr[3]; if (!like) return 0;
+    memcpy(vm_base + mem, vm_base + like, 0x14);
+    for (uint32_t i = 0; i <= len; i++) { vm_base[mem + 0x20 + 2 * i] = 0; vm_base[mem + 0x21 + 2 * i] = (uint8_t)words[i]; }
+    strcpy((char*)vm_base + mem + 0x20 + 2 * len + 2, name);
+    g_w32(mem, mem + 0x20 + 2 * len + 2); g_w32(mem + 4, mem + 0x20);
+    AcquireSRWLockExclusive(&lock); if (n < 16) made[n++] = { name, mem }; ReleaseSRWLockExclusive(&lock);
+    return mem;
+}
+
+void func_0068ACE8(ppu_context* ctx)
+{
+    const char* name = g_str((uint32_t)ctx->gpr[4]);
+    if (!strncmp(name, "lair/", 5)) { ctx->gpr[3] = own_text(ctx, name); return; }
+    const uint32_t texts = (uint32_t)ctx->gpr[3]; func_0068ACE8_lifted(ctx);
+    if (ctx->gpr[3]) ctx->gpr[3] = lair_text(ctx, texts, name, (uint32_t)ctx->gpr[3]);
+}

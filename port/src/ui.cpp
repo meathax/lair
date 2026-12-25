@@ -1,0 +1,471 @@
+/* PC SETTINGS in the game's look: its own options backdrop, highlight, arrows and slider (from the player's game files)
+ * and a calligraphic Roman in small capitals (Palatino, part of Windows). Dear ImGui draws the quads and the letters. */
+#include "lair.h"
+#include "ui.h"
+#include "settings.h"
+#include "host_input.h"
+#include "archive.h"
+#include "glyphs.h"
+#include "rsx_draw_engine.h"
+#include "rsx_host_mouse.h"
+#include "../third_party/imgui/imgui.h"
+#include "../third_party/imgui/imgui_internal.h"
+#include "../third_party/imgui/backends/imgui_impl_dx12.h"
+#include <windows.h>
+#include <d3d12.h>
+#include <math.h>
+#include <stdio.h>
+#include <string>
+#include <vector>
+
+/* ---- pages ---------------------------------------------------------------------------------- */
+
+enum { ACT_BUTTONS = 1000, ACT_RESET, ACT_QUIT };
+struct Page { const char* name; std::vector<int> rows; };
+static const Page k_pages[] = {
+    { "Display",  { S_DISPLAY, S_WINDOW, S_RESOLUTION, S_FPS, S_VSYNC, S_ASPECT, S_HDR, S_HDR_WHITE } },
+    { "Graphics", { S_AA, S_ANISO, S_SHADOWS, S_MOTION_BLUR, S_DOF, S_BLOOM, S_FOV } },
+    { "Camera",   { S_CAMERA, S_LOOK_SPEED, S_MOUSE_SPEED, S_LOOK_DIST, S_LOOK_BACK, S_LOCK_VIEW, S_INVERT_LOOK } },
+    { "Flight",   { S_CONTROLS, S_TURN_SPEED, S_INVERT_FLY, S_AUTO_LEVEL, S_MOUSE_STEER, S_LOCK_MODE, S_LOCK_STEER } },
+    { "Controls", { S_CONTROLS, ACT_BUTTONS, S_RUMBLE, S_DEADZONE, S_CURVE } },
+    { "System",   { S_VOLUME, S_MUTE_BACK, S_PAUSE_BACK, S_SKIP_INTRO, S_SHOW_FPS, ACT_RESET, ACT_QUIT } },
+};
+/* Settings that only the enhanced camera or the enhanced controls have. */
+static const char* needs(int id)
+{
+    const bool cam = !lair_set[S_CAMERA], ctl = !lair_set[S_CONTROLS];
+    if (cam && (id == S_LOOK_SPEED || id == S_LOOK_DIST || id == S_LOOK_BACK || id == S_LOCK_VIEW || id == S_MOUSE_STEER)) return "Only with the Enhanced flight camera.";
+    if (ctl && (id == S_TURN_SPEED || id == S_AUTO_LEVEL || id == S_MOUSE_STEER || id == S_LOCK_MODE || id == S_LOCK_STEER)) return "Only with the Enhanced flight controls.";
+    return nullptr;
+}
+enum { N_PAGES = sizeof k_pages / sizeof k_pages[0] };
+static const char* const k_does[B_COUNT] = {
+    "Flap Wings, Run", "Claws and Tail", "Fire", "Mount, Bite, Use", "Lock On, Pick Up", "Dash; Stick Aside: Dodge", "Change Camera", "Pause",
+    "Half Turn", "Centre the View; Hold: Objective", "Rage", "Dragon Vision", "Dodge Left", "Dodge Right", "Brake; with R2: Land, Take Off", "Fly Faster",
+    "Dive, Walk Ahead", "Climb, Walk Back", "Turn Left", "Turn Right" };
+
+/* ---- state ---------------------------------------------------------------------------------- */
+
+enum Mode { M_CLOSED, M_PAGES, M_BUTTONS, M_CAPTURE, M_QUIT, M_RESET };
+static Mode s_mode = M_CLOSED, s_back = M_CLOSED;
+static int s_page, s_row[N_PAGES], s_brow, s_bcol, s_yes;
+static bool s_resume;                             /* we pressed Pause to open: press Back again when closing */
+static volatile LONG s_ask;                       /* 1 PC settings from the game's menu, 2 the quit question */
+static float s_fade, s_time, s_glow_y = -1;
+static HostPad s_pad; static uint8_t s_seen[U_COUNT];
+
+void lair_pc_menu(bool) { InterlockedExchange(&s_ask, 1); }
+void lair_quit_question(void) { InterlockedExchange(&s_ask, 2); }
+
+/* ---- drawing -------------------------------------------------------------------------------- */
+
+static ImDrawList* D; static float K = 1, OX = 0, OY = 0;       /* the page is laid out on 1280 x 720, centred */
+static ImFont *f_text, *f_italic;
+static ImVec2 P(float x, float y) { return ImVec2(OX + x * K, OY + y * K); }
+static ImU32 rgba(int r, int g, int b, float a) { return IM_COL32(r, g, b, (int)(255 * (a < 0 ? 0 : a > 1 ? 1 : a) + .5f)); }
+static ImU32 cream(float a) { return rgba(245, 233, 205, a); }
+static ImU32 gold(float a) { return rgba(255, 208, 84, a); }
+
+struct Art { const char* name; ImTextureData* t; bool tried; };
+enum { T_BACK, T_BACK2, T_PATTERN, T_STRIP, T_LEFT, T_RIGHT, T_CURSOR, T_METER, T_METER_FRAME, T_ART };
+static Art s_art[T_ART] = { { "soundSettingsBackground" }, { "soundSettings_Background2ndLayer" }, { "menu_bgp_options.2" }, { "menu_CommonHighlightFront2.1" },
+    { "menu_CommonArrowsLeft.1" }, { "menu_CommonArrowsRight.1" }, { "soundSettingsCursor" }, { "soundSettingsMeterColorSpread" }, { "soundSettingsMeterFrame" } };
+
+static ImTextureData* upload(const std::vector<uint8_t>& px, int w, int h)
+{
+    ImTextureData* t = IM_NEW(ImTextureData)(); t->Create(ImTextureFormat_RGBA32, w, h); memcpy(t->Pixels, px.data(), px.size()); t->UseColors = true;
+    ImGui::RegisterUserTexture(t); return t;
+}
+static ImTextureData* art(int i)
+{
+    Art& a = s_art[i];
+    if (!a.tried) {
+        a.tried = true; Picture p;
+        if (lair_picture(a.name, &p)) {
+            if (i == T_PATTERN) for (size_t k = 0; k < p.rgba.size(); k += 4) { p.rgba[k + 3] = p.rgba[k]; p.rgba[k] = p.rgba[k + 1] = p.rgba[k + 2] = 255; }
+            a.t = upload(p.rgba, p.w, p.h);
+        }
+    }
+    return a.t;
+}
+static ImTextureData* glyph(int g, bool key)
+{
+    static struct { int id; ImTextureData* t; } c[96]; static int n; const int id = g | (key ? 0x1000 : 0);
+    for (int i = 0; i < n; i++) if (c[i].id == id) return c[i].t;
+    if (n == 96) return NULL;
+    std::vector<uint8_t> px; const int H = 128, W = key ? H : (int)(H * lair_glyph_shape(g));
+    if (key) lair_key_glyph(g, W, H, &px); else lair_glyph(g, W, H, &px);
+    c[n] = { id, upload(px, W, H) }; return c[n++].t;
+}
+static void image(ImTextureData* t, float x0, float y0, float x1, float y1, ImU32 c, float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1)
+{ if (t) D->AddImage(t->GetTexRef(), P(x0, y0), P(x1, y1), ImVec2(u0, v0), ImVec2(u1, v1), c); }
+
+/* A button picture centred on x, y; returns its width. */
+static float button(int g, bool key, float x, float y, float h, float a, bool centred = true)
+{
+    ImTextureData* t = glyph(g, key); if (!t) return 0;
+    const float w = h * t->Width / t->Height; if (!centred) x += w * .5f;
+    image(t, x - w * .5f, y - h * .5f, x + w * .5f, y + h * .5f, rgba(255, 255, 255, a)); return w;
+}
+
+/* One line in small capitals; y is the middle of the capitals, x the left end, the middle or the right end (at 0, .5, 1). */
+static float text(float x, float y, float size, ImU32 c, const char* t, float at = 0, bool caps = true, ImFont* f = NULL, float shadow = .75f)
+{
+    if (!f) f = f_text; const float s = size * K, s2 = caps ? s * .80f : s;
+    ImFontBaked* b1 = f->GetFontBaked(s); const ImFontGlyph* H = b1->FindGlyph('H'); const float top = H ? H->Y0 : 0, base = H ? H->Y1 : s * .75f;
+    ImFontBaked* b2 = f->GetFontBaked(s2); const ImFontGlyph* H2 = b2->FindGlyph('H'); const float base2 = H2 ? H2->Y1 : base;
+    float px = 0, py = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        float w = 0; const char* p = t;
+        while (*p) {
+            const bool low = caps && *p >= 'a' && *p <= 'z'; char run[96]; int n = 0;
+            while (*p && n < 95 && (caps && *p >= 'a' && *p <= 'z') == low) { run[n++] = low ? (char)(*p - 32) : *p; p++; }
+            run[n] = 0; const float sz = low ? s2 : s;
+            if (pass) {
+                const ImVec2 q(floorf(px + w), floorf(py + base - (low ? base2 : base)));
+                if (shadow > 0) D->AddText(f, sz, ImVec2(q.x + 1.5f * K, q.y + 1.5f * K), rgba(0, 0, 0, shadow * (c >> 24) / 255.0f), run);
+                D->AddText(f, sz, q, c, run);
+            }
+            w += f->CalcTextSizeA(sz, FLT_MAX, 0, run).x;
+        }
+        if (!pass) { const ImVec2 o = P(x, y); px = o.x - w * at; py = o.y - (top + base) * .5f; } else return w / K;
+    }
+    return 0;
+}
+static void wrapped(float x, float y, float size, float width, ImU32 c, const char* t)       /* centred lines of plain italic */
+{
+    std::string line, word; float yy = y; auto wide = [&](const std::string& s) { return f_italic->CalcTextSizeA(size * K, FLT_MAX, 0, s.c_str()).x / K; };
+    for (const char* p = t;; p++) {
+        if (*p && *p != ' ') { word += *p; continue; }
+        const std::string next = line.empty() ? word : line + " " + word;
+        if (wide(next) > width && !line.empty()) { text(x, yy, size, c, line.c_str(), .5f, false, f_italic); yy += size * 1.25f; line = word; } else line = next;
+        word.clear(); if (!*p) break;
+    }
+    text(x, yy, size, c, line.c_str(), .5f, false, f_italic);
+}
+/* A strip that fades out at both ends. */
+static void strip(ImTextureData* t, float x0, float y0, float x1, float y1, float fade, ImU32 c)
+{
+    const ImTextureRef ref = t ? t->GetTexRef() : D->_Data->FontAtlas->TexRef; const ImVec2 white = D->_Data->TexUvWhitePixel;
+    D->PushTexture(ref); D->PrimReserve(18, 8);
+    const float xs[4] = { x0, x0 + fade, x1 - fade, x1 }; const ImDrawIdx b = (ImDrawIdx)D->_VtxCurrentIdx;
+    for (int i = 0; i < 3; i++) for (const int k : { 0, 1, 2, 1, 3, 2 }) D->PrimWriteIdx((ImDrawIdx)(b + i * 2 + k));
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 2; j++)
+        D->PrimWriteVtx(P(xs[i], j ? y1 : y0), t ? ImVec2((xs[i] - x0) / (x1 - x0), (float)j) : white, i == 0 || i == 3 ? c & 0x00FFFFFF : c);
+    D->PopTexture();
+}
+static void frame(float x0, float y0, float x1, float y1, float a)          /* the game's box: a wide and a thin line */
+{
+    D->AddRectFilled(P(x0, y0), P(x1, y1), rgba(20, 9, 3, .62f * a));
+    D->AddRect(P(x0, y0), P(x1, y1), rgba(236, 206, 140, .55f * a), 0, 2.2f * K);
+    D->AddRect(P(x0 + 6, y0 + 6), P(x1 - 6, y1 - 6), rgba(236, 206, 140, .28f * a), 0, 1.0f * K);
+}
+
+static void backdrop(float W, float H, float a)
+{
+    ImTextureData* t = art(T_BACK); const ImVec2 full(W, H);
+    if (t) {
+        const float r = (W / H) / ((float)t->Width / t->Height); const float du = r < 1 ? (1 - r) * .5f : 0, dv = r > 1 ? (1 - 1 / r) * .5f : 0;
+        D->AddImage(t->GetTexRef(), ImVec2(0, 0), full, ImVec2(du, dv), ImVec2(1 - du, 1 - dv), rgba(150, 140, 130, a));
+        if (ImTextureData* t2 = art(T_BACK2)) D->AddImage(t2->GetTexRef(), ImVec2(0, 0), full, ImVec2(du, dv), ImVec2(1 - du, 1 - dv), rgba(140, 130, 120, a * (.25f + .20f * sinf(s_time * .9f))));
+    } else D->AddRectFilledMultiColor(ImVec2(0, 0), full, rgba(70, 30, 8, a), rgba(30, 10, 4, a), rgba(16, 6, 3, a), rgba(84, 40, 10, a));
+    if (ImTextureData* pt = art(T_PATTERN)) {                                    /* the ornament, turning slowly */
+        const float th = s_time * .02f, S = H * .62f, c = cosf(th) * S, s = sinf(th) * S; const ImVec2 o(W * .5f, H * .5f);
+        D->PushTexture(pt->GetTexRef()); const int n = 3 + (int)(W / H);
+        for (int j = -n; j < n; j++) for (int i = -n; i < n; i++) {
+            const auto at = [&](float u, float v) { return ImVec2(o.x + u * c - v * s, o.y + u * s + v * c); };
+            const ImVec2 q[4] = { at((float)i, (float)j), at(i + 1.f, (float)j), at(i + 1.f, j + 1.f), at((float)i, j + 1.f) };
+            D->AddImageQuad(pt->GetTexRef(), q[0], q[1], q[2], q[3], ImVec2(0, 0), ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1), rgba(40, 14, 2, .20f * a));
+        }
+        D->PopTexture();
+    }
+    const ImU32 e = rgba(0, 0, 0, .72f * a), z = rgba(0, 0, 0, 0);
+    D->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, H * .30f), e, e, z, z); D->AddRectFilledMultiColor(ImVec2(0, H * .72f), full, z, z, e, e);
+}
+
+/* ---- navigation -------------------------------------------------------------------------------- */
+
+struct Nav { bool u[U_COUNT]; int dx, dy; bool fast; bool mouse, click, held; float mx, my; int wheel; };
+static Nav s_nav;
+
+static void navigate(float dt)
+{
+    static float hold; static int hx, hy; Nav& n = s_nav; n = {};
+    lair_host_pad_peek(&s_pad);
+    for (int i = 0; i < U_COUNT; i++) { n.u[i] = s_pad.ui_presses[i] != s_seen[i]; s_seen[i] = s_pad.ui_presses[i]; }
+    const int x = (int)(s_pad.ui >> U_RIGHT & 1) - (int)(s_pad.ui >> U_LEFT & 1), y = (int)(s_pad.ui >> U_DOWN & 1) - (int)(s_pad.ui >> U_UP & 1);
+    n.dx = (int)n.u[U_RIGHT] - (int)n.u[U_LEFT]; n.dy = (int)n.u[U_DOWN] - (int)n.u[U_UP];
+    if ((x || y) && x == hx && y == hy) { hold += dt; if (hold > .42f) { hold -= .075f; n.dx = x; n.dy = y; n.fast = true; } } else hold = 0;
+    hx = x; hy = y;
+
+    static POINT last; static float shown; POINT p; GetCursorPos(&p); HWND own = GetForegroundWindow(); RECT rc = {};
+    const bool front = lair_host_focused();
+    if (front && (abs(p.x - last.x) + abs(p.y - last.y)) > 1) shown = 3; else shown -= dt;
+    last = p; if (front) { ScreenToClient(own, &p); GetClientRect(own, &rc); }
+    static bool was; const bool lb = front && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    n.mouse = front && shown > 0 && PtInRect(&rc, p); n.held = lb && n.mouse; n.click = n.held && !was; was = lb; if (n.held) shown = 3;
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    if (rc.right > 0 && rc.bottom > 0) { n.mx = (p.x * ds.x / rc.right - OX) / K; n.my = (p.y * ds.y / rc.bottom - OY) / K; }
+    n.wheel = rsx_host_mouse_take_wheel();
+    rsx_host_mouse_hide(!n.mouse);
+}
+static bool over(float x0, float y0, float x1, float y1) { return s_nav.mouse && s_nav.mx >= x0 && s_nav.mx < x1 && s_nav.my >= y0 && s_nav.my < y1; }
+
+static void go(Mode m) { s_mode = m; s_glow_y = -1; InterlockedExchange(&lair_ui_open, m != M_CLOSED); }
+static void close_menu(void) { go(M_CLOSED); if (s_resume) { s_resume = false; lair_press(PS_CIRCLE, 120); } }
+
+/* ---- the pages ---------------------------------------------------------------------------------- */
+
+static void glow(float x0, float x1, float y, float h, float a, float dt)
+{
+    if (s_glow_y < 0) s_glow_y = y; s_glow_y += (y - s_glow_y) * (1 - expf(-dt * 22));
+    const float p = .82f + .18f * sinf(s_time * 5.0f), c = s_glow_y;
+    strip(NULL, x0 - 20, c - h * .75f, x1 + 20, c + h * .75f, 140, rgba(255, 150, 30, .16f * a * p));
+    strip(art(T_STRIP), x0, c - h * .5f, x1, c + h * .5f, 120, art(T_STRIP) ? rgba(255, 255, 255, .92f * a * p) : gold(.85f * a * p));
+}
+static void prompt(float x, float y, int g, int key, const char* t, float a, bool right)
+{
+    const bool kb = s_pad.kind == HK_KEYBOARD; const float h = 30;
+    if (right) { const float w = text(x, y, 21, cream(a), t, 1); button(kb ? key : g, kb, x - w - 24, y, h, a); }
+    else { const float w = button(kb ? key : g, kb, x, y, h, a, false); text(x + w + 9, y, 21, cream(a), t); }
+}
+static void title(const char* t, float a) { text(640, 58, 46, cream(a), t, .5f, true, NULL, .9f); }
+
+static std::string value_text(int id)
+{
+    const SettingDef& d = lair_setting_defs[id]; char b[64];
+    if (d.names) return d.names[lair_set[id] - d.lo];
+    snprintf(b, sizeof b, d.unit ? d.unit : "%d", lair_set[id]); return b;
+}
+
+static void pages(float a, float dt)
+{
+    title("PC Settings", a);
+    /* the page names */
+    float w[N_PAGES], sum = 0; for (int i = 0; i < N_PAGES; i++) { w[i] = text(0, -500, 24, 0, k_pages[i].name) + 46; sum += w[i]; }
+    float x = 640 - sum * .5f; const bool kb = s_pad.kind == HK_KEYBOARD;
+    button(kb ? 'Q' : G_LB, kb, x - 30, 112, 27, a); button(kb ? 'E' : G_RB, kb, x + sum + 30, 112, 27, a);
+    for (int i = 0; i < N_PAGES; i++) {
+        const bool on = i == s_page, hov = over(x, 96, x + w[i], 128);
+        text(x + w[i] * .5f, 112, 24, on ? gold(a) : cream(a * (hov ? .95f : .6f)), k_pages[i].name, .5f);
+        if (on) strip(NULL, x + 6, 127, x + w[i] - 6, 129, w[i] * .35f, gold(.9f * a));
+        if (hov && s_nav.click && !on) { s_page = i; s_glow_y = -1; }
+        x += w[i];
+    }
+    if (s_nav.u[U_PREV]) { s_page = (s_page + N_PAGES - 1) % N_PAGES; s_glow_y = -1; }
+    if (s_nav.u[U_NEXT]) { s_page = (s_page + 1) % N_PAGES; s_glow_y = -1; }
+
+    const Page& pg = k_pages[s_page]; const int n = (int)pg.rows.size(); int& row = s_row[s_page]; if (row >= n) row = 0;
+    const float x0 = 170, x1 = 1110, y0 = 146, y1 = 594, step = 46, top = 180;
+    frame(x0, y0, x1, y1, a);
+    if (s_nav.dy) row = (row + s_nav.dy + n) % n;
+    for (int i = 0; i < n; i++) if (over(x0, top + i * step - step * .5f, x1, top + i * step + step * .5f)) { static float lx, ly; if (s_nav.mx != lx || s_nav.my != ly || s_nav.click) row = i; if (i == row) { lx = s_nav.mx; ly = s_nav.my; } }
+    glow(x0 + 14, x1 - 14, top + row * step, 36, a, dt);
+
+    for (int i = 0; i < n; i++) {
+        const int id = pg.rows[i]; const float y = top + i * step; const bool on = i == row;
+        const ImU32 c = on ? rgba(24, 10, 2, a) : cream(a); const float sh = on ? 0 : .75f;
+        if (id >= ACT_BUTTONS) {
+            const char* t = id == ACT_BUTTONS ? "Buttons and Keys" : id == ACT_RESET ? "Restore All Defaults" : "Quit to Windows";
+            text(210, y, 27, c, t, 0, true, NULL, sh);
+            if (on && (s_nav.u[U_OK] || (s_nav.click && over(x0, y - step * .5f, x1, y + step * .5f)))) { s_yes = 0; s_back = M_PAGES; go(id == ACT_BUTTONS ? M_BUTTONS : id == ACT_RESET ? M_RESET : M_QUIT); return; }
+            continue;
+        }
+        const SettingDef& d = lair_setting_defs[id]; const std::string v = value_text(id);
+        const bool dead = needs(id) || id == S_HDR_WHITE && !lair_set[S_HDR] || id == S_WINDOW && lair_set[S_DISPLAY] != 0;
+        text(210, y, 27, dead && !on ? cream(a * .4f) : c, d.label, 0, true, NULL, sh);
+        const float vx0 = 640, vx1 = 1070, mid = (vx0 + vx1) * .5f; const bool number = !d.names;
+        if (number) {                                                            /* the game's slider: a meter and its emblem */
+            const float mx0 = vx0 + 40, mx1 = vx1 - 120, f = (lair_set[id] - d.lo) / (float)(d.hi - d.lo), px = mx0 + (mx1 - mx0) * f;
+            D->AddRectFilled(P(mx0 - 3, y - 7), P(mx1 + 3, y + 7), rgba(0, 0, 0, .55f * a), 7 * K);
+            if (ImTextureData* m = art(T_METER)) image(m, mx0, y - 5, px, y + 5, rgba(255, 255, 255, a), .02f, .30f, .02f + .96f * f, .70f); else D->AddRectFilled(P(mx0, y - 4), P(px, y + 4), gold(a));
+            if (ImTextureData* m = art(T_CURSOR)) image(m, px - 19, y - 19, px + 19, y + 19, rgba(255, 255, 255, a)); else D->AddCircleFilled(P(px, y), 9 * K, cream(a));
+            text(vx1 - 36, y, 24, c, v.c_str(), .5f, true, NULL, sh);
+            if (on && s_nav.held && over(mx0 - 20, y - step * .5f, mx1 + 20, y + step * .5f)) {
+                const float g = (s_nav.mx - mx0) / (mx1 - mx0); int nv = d.lo + (int)((g < 0 ? 0 : g > 1 ? 1 : g) * (d.hi - d.lo) + .5f); nv = d.lo + (nv - d.lo + d.step / 2) / d.step * d.step; lair_setting_put(id, nv); }
+        } else text(mid, y, 25, dead && !on ? cream(a * .4f) : c, v.c_str(), .5f, true, NULL, sh);
+        if (on) {
+            const bool lo = lair_set[id] > d.lo, hi = lair_set[id] < d.hi; const float ax0 = vx0 + 8, ax1 = number ? vx1 - 92 : vx1 - 8, pulse = .8f + .2f * sinf(s_time * 6);
+            const float s = 23;
+            for (int side = 0; side < 2; side++) if (side ? hi : lo) {
+                const float cx = side ? ax1 : ax0;
+                if (art(T_LEFT) && art(T_RIGHT)) image(art(side ? T_RIGHT : T_LEFT), cx - s, y - s, cx + s, y + s, rgba(120, 26, 0, a * pulse));
+                else text(cx, y, 27, c, side ? ">" : "<", .5f);
+            }
+            int dx = s_nav.dx; const bool wrap = d.names && s_nav.u[U_OK];
+            if (s_nav.click && !number) { if (over(vx0 - 20, y - step * .5f, mid, y + step * .5f)) dx = -1; else if (over(mid, y - step * .5f, vx1 + 20, y + step * .5f)) dx = 1; }
+            if (dx) lair_setting_put(id, lair_set[id] + dx * d.step);
+            else if (wrap) lair_setting_put(id, lair_set[id] == d.hi ? d.lo : lair_set[id] + d.step);
+            if (s_nav.u[U_RESET]) lair_setting_put(id, d.def);
+        }
+    }
+    const int id = pg.rows[row];
+    wrapped(640, 620, 21, 900, cream(.85f * a), id == ACT_BUTTONS ? "Choose the button and the keys for every move." : id == ACT_RESET ? "Every setting and button back to how it came." :
+            id == ACT_QUIT ? "Leaves the game. Progress since the last save is lost." : needs(id) ? needs(id) : lair_setting_defs[id].help);
+    prompt(60, 676, G_B, VK_ESCAPE, s_resume ? "Back to the Game" : "Back", a, false);
+    if (id < ACT_BUTTONS) prompt(1220, 676, G_X, VK_DELETE, "Default", a, true); else prompt(1220, 676, G_A, VK_RETURN, "Select", a, true);
+    if (s_nav.u[U_BACK]) close_menu();
+}
+
+static void buttons(float a, float dt)
+{
+    title("Buttons and Keys", a);
+    const float x0 = 170, x1 = 1110, y0 = 118, y1 = 624, top = 158, step = 23.2f; static const float cx[3] = { 700, 860, 1010 };
+    frame(x0, y0, x1, y1, a);
+    text(210, 136, 19, gold(a), "Move"); text(cx[0], 136, 19, gold(a), "Controller", .5f); text(cx[1], 136, 19, gold(a), "Key", .5f); text(cx[2], 136, 19, gold(a), "Second Key", .5f);
+    const bool cap = s_mode == M_CAPTURE;
+    if (!cap) {
+        s_brow = (s_brow + s_nav.dy + B_COUNT) % B_COUNT; s_bcol = (s_bcol + s_nav.dx + 3) % 3;
+        for (int i = 0; i < B_COUNT; i++) for (int k = 0; k < 3; k++) if (over(cx[k] - 74, top + i * step - step * .5f, cx[k] + 74, top + i * step + step * .5f)) {
+            static float lx, ly; if (s_nav.mx != lx || s_nav.my != ly) { s_brow = i; s_bcol = k; lx = s_nav.mx; ly = s_nav.my; } }
+        if (s_brow >= B_PAD && !s_bcol) s_bcol = 1;
+    }
+    glow(x0 + 14, x1 - 14, top + s_brow * step, 22, a, dt);
+    for (int i = 0; i < B_COUNT; i++) {
+        const float y = top + i * step; const bool on = i == s_brow; const ImU32 c = on ? rgba(24, 10, 2, a) : cream(a); const float sh = on ? 0 : .75f;
+        text(210, y, 20, c, k_does[i], 0, true, NULL, sh);
+        for (int k = 0; k < 3; k++) {
+            if (!k && i >= B_PAD) { text(cx[0], y, 17, c, "Left Stick", .5f, true, NULL, sh); continue; }
+            const bool sel = on && k == s_bcol;
+            if (sel) D->AddRect(P(cx[k] - 72, y - 11), P(cx[k] + 72, y + 11), rgba(110, 22, 0, a), 3 * K, 2.0f * K);
+            if (sel && cap) { text(cx[k], y, 17, rgba(110, 22, 0, a * (.6f + .4f * sinf(s_time * 9))), "Press...", .5f, true, NULL, 0); continue; }
+            if (!k) button(lair_pad[i], false, cx[0], y, 21, a);
+            else text(cx[k], y, 18, c, lair_key_name(lair_key[i][k - 1]), .5f, true, NULL, sh);
+        }
+    }
+    if (cap) {
+        wrapped(640, 648, 20, 900, cream(a), s_bcol ? "Press the new key or mouse button. Esc leaves it as it was." : "Press the new button on the controller. Esc leaves it as it was.");
+        const int v = lair_host_captured();
+        if (v < 0) return;
+        lair_host_capture(false); memcpy(s_seen, s_pad.ui_presses, sizeof s_seen); s_mode = M_BUTTONS;
+        if (v == 0x100 + VK_ESCAPE || (v >= 0x100) != (s_bcol > 0)) return;
+        if (!s_bcol) { for (int i = 0; i < B_PAD; i++) if (i != s_brow && lair_pad[i] == v) lair_pad[i] = lair_pad[s_brow]; lair_pad[s_brow] = v; }      /* the two swap */
+        else { const int key = v & 0xFF; for (auto& k : lair_key) for (int& o : k) if (o == key) o = 0; lair_key[s_brow][s_bcol - 1] = key; }
+        lair_settings_save(); return;
+    }
+    prompt(60, 676, G_B, VK_ESCAPE, "Back", a, false); prompt(1220, 676, G_A, VK_RETURN, "Change", a, true); prompt(1000, 676, G_X, VK_DELETE, "All Defaults", a, true);
+    if (s_nav.u[U_BACK]) { go(M_PAGES); return; }
+    if (s_nav.u[U_RESET]) { lair_buttons_default(); lair_settings_save(); }
+    if (s_nav.u[U_OK] || (s_nav.click && over(x0, top - step, x1, y1))) { lair_host_capture(true); s_mode = M_CAPTURE; }
+}
+
+static void question(float a, float dt, const char* t, const char* detail)
+{
+    frame(340, 240, 940, 480, a); text(640, 292, 34, cream(a), t, .5f); wrapped(640, 336, 21, 520, cream(.85f * a), detail);
+    if (s_nav.dx || s_nav.dy) s_yes = !s_yes;
+    static const char* const k[2] = { "No", "Yes" };
+    for (int i = 0; i < 2; i++) { const float x = i ? 760.f : 520.f; if (over(x - 100, 400, x + 100, 450) && s_nav.mouse) s_yes = i;
+        if (s_yes == i) strip(art(T_STRIP), x - 110, 407, x + 110, 443, 60, art(T_STRIP) ? rgba(255, 255, 255, .92f * a) : gold(.9f * a));
+        text(x, 425, 28, s_yes == i ? rgba(24, 10, 2, a) : cream(a), k[i], .5f, true, NULL, s_yes == i ? 0 : .75f); }
+    const bool ok = s_nav.u[U_OK] || (s_nav.click && over(420, 400, 860, 450)); const Mode m = s_mode, back = s_back;
+    if (s_nav.u[U_BACK] || (ok && !s_yes)) { if (back == M_CLOSED) close_menu(); else go(back); return; }
+    if (!ok) return;
+    if (m == M_QUIT) { ps3_host_quit("the player quit"); return; }
+    for (int i = 0; i < S_COUNT; i++) lair_setting_put(i, lair_setting_defs[i].def);
+    lair_buttons_default(); lair_settings_save(); go(M_PAGES);
+}
+
+/* ---- once per shown frame -------------------------------------------------------------------------- */
+
+static float s_fps; static LARGE_INTEGER s_qf, s_ql;
+
+static void step(const rsx_overlay_frame* f, float dt)
+{
+    ImGuiIO& io = ImGui::GetIO(); const float W = io.DisplaySize.x, H = io.DisplaySize.y;
+    D = ImGui::GetBackgroundDrawList(); K = H / 720; if (W / H < 16 / 9.0f) K = W / 1280; OX = (W - 1280 * K) * .5f; OY = (H - 720 * K) * .5f;
+    s_time += dt; navigate(dt);
+    if (s_nav.u[U_TOGGLE] && s_mode != M_CAPTURE) {
+        if (s_mode == M_CLOSED) { s_resume = lair_in_play(); if (s_resume) lair_press(PS_START, 120); go(M_PAGES); } else { lair_host_capture(false); close_menu(); }
+    }
+    if (const LONG ask = InterlockedExchange(&s_ask, 0)) if (s_mode == M_CLOSED) { s_resume = false; s_yes = 0; s_back = M_CLOSED; for (bool& u : s_nav.u) u = false; s_nav.dx = s_nav.dy = 0; go(ask == 1 ? M_PAGES : M_QUIT); }
+    if (s_mode == M_CLOSED) s_fade = 0; else if ((s_fade += dt * 6) > 1) s_fade = 1;
+    if (s_mode != M_CLOSED) {
+        backdrop(W, H, (s_mode == M_QUIT && s_back == M_CLOSED ? .6f : 1.0f) * s_fade);
+        switch (s_mode) {
+        case M_PAGES: pages(s_fade, dt); break;
+        case M_BUTTONS: case M_CAPTURE: buttons(s_fade, dt); break;
+        case M_QUIT: question(s_fade, dt, "Quit to Windows?", "Progress since the last save is lost."); break;
+        case M_RESET: question(s_fade, dt, "Restore All Defaults?", "Every setting and every button goes back to how it came."); break;
+        default: break;
+        }
+    }
+    if (lair_set[S_SHOW_FPS]) { char b[32]; snprintf(b, sizeof b, "%.0f FPS", s_fps); text(12 - OX / K, 18 - OY / K, 20, gold(.95f), b, 0, false); }
+}
+
+/* The pointer: held in the window while the mouse flies the dragon, only hidden otherwise. */
+static void pointer(void)
+{
+    HostPad p; lair_host_pad_peek(&p);
+    const bool look = s_mode == M_CLOSED && p.kind == HK_KEYBOARD && lair_in_play() && lair_host_focused();
+    static int was = -1; if ((int)look != was) { was = look; rsx_host_mouse_capture(look); }
+    if (s_mode == M_CLOSED) rsx_host_mouse_hide(1);
+}
+/* Half way on the slider is about half as loud to the ear. */
+extern "C" volatile float g_audio_gain;
+static void loudness(void)
+{
+    const float v = lair_set[S_VOLUME] * .01f;
+    g_audio_gain = lair_set[S_MUTE_BACK] && !lair_host_focused() ? 0 : v * v;
+}
+static void background_pause(void)
+{
+    static bool front = true; const bool now = lair_host_focused();
+    if (front && !now && lair_set[S_PAUSE_BACK] && s_mode == M_CLOSED && lair_in_play()) lair_press(PS_START, 120);
+    front = now;
+}
+
+void lair_ui_background(void) { background_pause(); loudness(); }
+
+static ImGuiContext* s_ctx; static ID3D12DescriptorHeap* s_heap; static UINT s_inc; static std::vector<int> s_free; static DXGI_FORMAT s_fmt; static bool s_failed;
+
+static bool ready(const rsx_overlay_frame* f)
+{
+    if (s_failed) return false; ID3D12Device* dev = (ID3D12Device*)f->device;
+    if (!s_ctx) {
+        s_ctx = ImGui::CreateContext(); ImGui::SetCurrentContext(s_ctx); ImGuiIO& io = ImGui::GetIO(); io.IniFilename = NULL; io.LogFilename = NULL;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoKeyboard;
+        char dir[MAX_PATH]; GetWindowsDirectoryA(dir, MAX_PATH); const std::string fonts = std::string(dir) + "\\Fonts\\";
+        auto load = [&](std::initializer_list<const char*> names) { for (const char* n : names) if (GetFileAttributesA((fonts + n).c_str()) != INVALID_FILE_ATTRIBUTES) if (ImFont* x = io.Fonts->AddFontFromFileTTF((fonts + n).c_str(), 32)) return x; return io.Fonts->AddFontDefault(); };
+        f_text = load({ "pala.ttf", "constan.ttf", "georgia.ttf", "times.ttf" }); f_italic = load({ "palai.ttf", "constani.ttf", "georgiai.ttf", "timesi.ttf" });
+    }
+    ImGui::SetCurrentContext(s_ctx);
+    if (!s_heap) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 160, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s_heap)))) { s_failed = true; fprintf(stderr, "[ui] no descriptor heap: PC SETTINGS cannot be drawn\n"); return false; }
+        s_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV); for (int i = 159; i >= 0; i--) s_free.push_back(i);
+    }
+    if (s_fmt != (DXGI_FORMAT)f->format) {
+        if (s_fmt) ImGui_ImplDX12_Shutdown();
+        ImGui_ImplDX12_InitInfo ii; ii.Device = dev; ii.CommandQueue = (ID3D12CommandQueue*)f->queue; ii.NumFramesInFlight = (int)f->frames_in_flight + 2; ii.RTVFormat = (DXGI_FORMAT)f->format;
+        ii.DSVFormat = DXGI_FORMAT_UNKNOWN; ii.SrvDescriptorHeap = s_heap;
+        ii.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* c, D3D12_GPU_DESCRIPTOR_HANDLE* g) {
+            const int i = s_free.empty() ? 0 : s_free.back(); if (!s_free.empty()) s_free.pop_back();
+            c->ptr = s_heap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)i * s_inc; g->ptr = s_heap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)i * s_inc; };
+        ii.SrvDescriptorFreeFn = [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE c, D3D12_GPU_DESCRIPTOR_HANDLE) { s_free.push_back((int)((c.ptr - s_heap->GetCPUDescriptorHandleForHeapStart().ptr) / s_inc)); };
+        if (!ImGui_ImplDX12_Init(&ii)) { s_failed = true; fprintf(stderr, "[ui] the drawing layer did not start: no PC SETTINGS\n"); return false; }
+        s_fmt = (DXGI_FORMAT)f->format;
+    }
+    return true;
+}
+
+static void on_frame(const rsx_overlay_frame* f, void*)
+{
+    LARGE_INTEGER q; QueryPerformanceCounter(&q); if (!s_qf.QuadPart) { QueryPerformanceFrequency(&s_qf); s_ql = q; }
+    float dt = (float)((double)(q.QuadPart - s_ql.QuadPart) / (double)s_qf.QuadPart); s_ql = q;
+    static float acc; static int cnt; acc += dt; if (++cnt, acc >= .5f) { s_fps = cnt / acc; acc = 0; cnt = 0; }
+    if (dt > .1f) dt = .1f; if (dt < .0005f) dt = .0005f;
+    pointer();
+    /* nothing of ours on screen: only look for the keys that open it */
+    if (s_mode == M_CLOSED && !s_ask && !lair_set[S_SHOW_FPS]) { HostPad p; lair_host_pad_peek(&p); if (p.ui_presses[U_TOGGLE] == s_seen[U_TOGGLE]) { memcpy(s_seen, p.ui_presses, sizeof s_seen); return; } }
+    if (f->api != RSX_OVERLAY_D3D12 || !f->width || !f->height || !ready(f)) return;
+    ImGuiIO& io = ImGui::GetIO(); io.DeltaTime = dt; io.DisplaySize = ImVec2((float)f->width, (float)f->height);
+    ImGui_ImplDX12_NewFrame(); ImGui::NewFrame(); step(f, dt); ImGui::Render();
+    ID3D12GraphicsCommandList* list = (ID3D12GraphicsCommandList*)f->list; list->SetDescriptorHeaps(1, &s_heap);
+    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
+}
+
+void lair_ui_start(void)
+{
+    rsx_host_window_escape_closes(0);
+    rsx_overlay_set(on_frame, NULL);
+}
