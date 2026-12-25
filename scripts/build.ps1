@@ -1,12 +1,13 @@
-# Incremental developer build:  .\scripts\build.ps1 [-Harness] [-Reconfigure]
-param([switch]$Harness, [switch]$Reconfigure, [string]$Dir = 'port')
+# Incremental developer build:  .\scripts\build.ps1 [-Harness] [-Reconfigure] [-Dir NAME] [-Pgo GEN|FILE]   (the profile of scripts/pgo.sh is used when there is one)
+param([switch]$Harness, [switch]$Reconfigure, [string]$Dir = 'port', [string]$Pgo = "$PSScriptRoot\..\work\pgo\lair.profdata")
 . $PSScriptRoot\env.ps1 *> $null
 # background shells start BelowNormal, which Windows keeps on the E-cores; children inherit this
 (Get-Process -Id $PID).PriorityClass = 'Normal'
 $b = "$LairRoot\build\$Dir"
+if ($Pgo -ne 'GEN') { $Pgo = if (Test-Path $Pgo) { (Resolve-Path $Pgo).Path -replace '\\', '/' } else { '' } }
 if ($Reconfigure -or -not (Test-Path "$b\build.ninja")) {
     cmake -S "$LairRoot\port" -B $b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-        "-DLAIR_BOOT_HARNESS=$(if ($Harness) {'ON'} else {'OFF'})" "-DPython3_EXECUTABLE=$LairRoot\tools\venv\Scripts\python.exe" *> "$LairRoot\build\$Dir-configure.log"
+        "-DLAIR_PGO=$Pgo" "-DLAIR_BOOT_HARNESS=$(if ($Harness) {'ON'} else {'OFF'})" "-DPython3_EXECUTABLE=$LairRoot\tools\venv\Scripts\python.exe" *> "$LairRoot\build\$Dir-configure.log"
     if ($LASTEXITCODE) { Get-Content "$LairRoot\build\$Dir-configure.log" -Tail 25; exit 1 }
 }
 $t = Get-Date

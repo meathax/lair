@@ -19,6 +19,9 @@
 void func_0017F63C_lifted(ppu_context* ctx);
 
 #ifdef LAIR_DEV
+#ifdef LAIR_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);
+#endif
 float lair_tune(const char* name, float value)
 {
     static struct { char name[32]; float v; } t[128]; static int n; static ULONGLONG at; static CRITICAL_SECTION cs; static LONG once;
@@ -28,6 +31,9 @@ float lair_tune(const char* name, float value)
     if (GetTickCount64() - at > 500) {
         at = GetTickCount64(); n = 0;
         if (FILE* f = fopen("tune.txt", "r")) { while (n < 128 && fscanf(f, "%31s %f", t[n].name, &t[n].v) == 2) n++; fclose(f); }
+#ifdef LAIR_PGO_GEN      /* "pgodump N" (counting up) writes the profile so far to LLVM_PROFILE_FILE */
+        static float dumped; for (int i = 0; i < n; i++) if (!strcmp(t[i].name, "pgodump") && t[i].v > dumped) { dumped = t[i].v; fprintf(stderr, "[pgo] written: %d\n", __llvm_profile_write_file()); }
+#endif
     }
     for (int i = 0; i < n; i++) if (!strcmp(t[i].name, name)) { value = t[i].v; break; }
     LeaveCriticalSection(&cs);

@@ -53,15 +53,22 @@ extern u32 ppu_vm_size;
 
 /* ------------------------------------------------------------------------- */
 
+#ifndef ENG_MAX_SURFACES   /* the eviction test sets both to 64 */
 #define ENG_MAX_SURFACES   256   /* Lair renders its water into every mip level of several textures */
 #define ENG_MAX_ZDEPTHS    128
+#endif
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
 #define ENG_MAX_VTEXTURES  64
 #define ENG_MAX_PIPELINES  8192
 /* Open-addressed indexes over the texture and pipeline caches (entry + 1, 0
  * empty), at most half full. */
+#if RSX_DRAW_ENGINE_TEXTURE_CACHE <= 2048
 #define ENG_TEX_INDEX      4096u
+#else
+#define ENG_TEX_INDEX      32768u
+#endif
 #define ENG_PIPE_INDEX     16384u
+_Static_assert(ENG_TEX_INDEX >= 2u * RSX_DRAW_ENGINE_TEXTURE_CACHE, "the texture index is at most half full");
 #define ENG_MAX_BATCHES    256
 #define ENG_VERT_STRIDE    (RSX_DSP_NUM_VERTEX_ATTR * 16u)
 #define ENG_INVALID        0xFFFFFFFFu
@@ -1446,12 +1453,57 @@ static void eng_tex_index_add(u32 index)
     g.tex_index[i] = index + 1u;
 }
 
-/* An evicted entry took another key: linear probing has no cheap delete, so
- * the index is rebuilt (only when the cache is full and turning over). */
-static void eng_tex_index_rebuild(void)
+static u32 eng_tex_entry_hash(const eng_texture* e)
 {
-    memset(g.tex_index, 0, sizeof g.tex_index);
-    for (u32 i = 0; i < g.n_textures; i++) eng_tex_index_add(i);
+    return eng_tex_key_hash(e->location, e->offset, e->format, e->width, e->height,
+                            e->pitch, e->remap, e->cubemap, e->depth) & (ENG_TEX_INDEX - 1u);
+}
+
+/* Takes an entry out before it is given another key: those that were put
+ * behind it move up, so no search ends early at the hole. */
+static void eng_tex_index_remove(u32 index)
+{
+    const u32 m = ENG_TEX_INDEX - 1u;
+    u32 i = eng_tex_entry_hash(&g.textures[index]);
+    while (g.tex_index[i] != index + 1u) { if (!g.tex_index[i]) return; i = (i + 1u) & m; }
+    for (u32 k = (i + 1u) & m; g.tex_index[k]; k = (k + 1u) & m) {
+        const u32 home = eng_tex_entry_hash(&g.textures[g.tex_index[k] - 1u]);
+        if (((k - home) & m) >= ((k - i) & m)) { g.tex_index[i] = g.tex_index[k]; i = k; }
+    }
+    g.tex_index[i] = 0;
+}
+
+/* The least recently used texture. The oldest are looked for a batch at a
+ * time: one used since is skipped, and every other texture is newer. */
+#define ENG_TEX_OLD 256u
+static struct { u32 n; u32 index[ENG_TEX_OLD]; u64 serial[ENG_TEX_OLD]; } s_tex_old;   /* oldest last */
+static u32 eng_tex_oldest(void)
+{
+    for (;;) {
+        while (s_tex_old.n) {
+            const u32 k = --s_tex_old.n;
+            if (s_tex_old.index[k] < g.n_textures && g.textures[s_tex_old.index[k]].last_use_serial == s_tex_old.serial[k])
+                return s_tex_old.index[k];
+        }
+        u32 n = 0;                                /* newest first while collecting */
+        for (u32 i = 0; i < g.n_textures; i++) {
+            const u64 s = g.textures[i].last_use_serial;
+            u32 k;
+            if (n == ENG_TEX_OLD) {
+                if (s >= s_tex_old.serial[0]) continue;
+                for (k = 0; k + 1u < n && s_tex_old.serial[k + 1u] > s; k++) {
+                    s_tex_old.serial[k] = s_tex_old.serial[k + 1u]; s_tex_old.index[k] = s_tex_old.index[k + 1u];
+                }
+            } else {
+                for (k = n++; k && s_tex_old.serial[k - 1u] < s; k--) {
+                    s_tex_old.serial[k] = s_tex_old.serial[k - 1u]; s_tex_old.index[k] = s_tex_old.index[k - 1u];
+                }
+            }
+            s_tex_old.serial[k] = s; s_tex_old.index[k] = i;
+        }
+        s_tex_old.n = n;
+        if (!n) return 0;
+    }
 }
 
 static inline u32 eng_pipe_key_slot(u64 key)
@@ -2210,10 +2262,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     if (g.n_textures < ENG_MAX_TEXTURES) {
         index = g.n_textures++;
     } else {
-        index = 0;
-        for (u32 i = 1; i < g.n_textures; i++)
-            if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
-                index = i;
+        index = eng_tex_oldest();
         evicted = g.textures[index].handle;
     }
 
@@ -2237,10 +2286,11 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     s_slot_standin_flags = e.standin_flags;
     if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
     if (e.handle || !evicted) {
+        if (evicted) eng_tex_index_remove(index);
         g.textures[index] = e;
         s_tex_open[index].n = 0;
         s_tex_gen++;
-        if (evicted) eng_tex_index_rebuild(); else eng_tex_index_add(index);
+        eng_tex_index_add(index);
     }
     return e.handle;
     }
@@ -3369,6 +3419,8 @@ static u32 eng_pipe_poll(eng_pipeline* p)
     free(p->job); p->job = NULL;
     return p->handle;
 }
+/* Pipelines the frames now being drawn wait for: the back end builds nothing ahead of time meanwhile. */
+int rsx_draw_engine_builds_open(void) { return (int)__atomic_load_n(&s_pj_open, __ATOMIC_RELAXED); }
 /* RSX_ASYNC_HOLD=<n>: a frame that left out n draws or more, for pipelines still being built, is not shown, and the walker
  * waits for every build asked for (RSX_ASYNC_HOLD_MS a frame at most, default 3000). A scene this machine meets for the
  * first time then starts a moment later, behind the picture before it, instead of piece by piece; a new effect or two in
@@ -3377,8 +3429,11 @@ static int eng_frame_held(void)
 {
     static long n = -1, ms;
     if (n < 0) { const char* e = getenv("RSX_ASYNC_HOLD"); n = e ? atol(e) : 0; e = getenv("RSX_ASYNC_HOLD_MS"); ms = e ? atol(e) : 3000; }
+    static double held;      /* seconds this scene has been held back so far: after RSX_ASYNC_HOLD_ALL (12) it is shown as far as it is */
+    static double most = -1; if (most < 0) { const char* e = getenv("RSX_ASYNC_HOLD_ALL"); most = e ? atof(e) : 12; }
     const u32 left_out = s_draws_pending; s_draws_pending = 0;
-    if (n <= 0 || left_out < (u32)n) return 0;
+    if (n <= 0 || left_out < (u32)n) { held = 0; return 0; }
+    if (held >= most) return 0;
     struct timespec t0, t1, dl; timespec_get(&t0, TIME_UTC);
     dl = t0; dl.tv_sec += ms / 1000L; dl.tv_nsec += (ms % 1000L) * 1000000L;
     if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
@@ -3388,11 +3443,13 @@ static int eng_frame_held(void)
     const u32 rest = s_pj_open;
     pj_unlock(&s_pj_mu);
     timespec_get(&t1, TIME_UTC);
+    held += (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
     fprintf(stderr, "[rsx engine] frame %u not shown: %u draws left out; waited %.0f ms for %u of %u pipelines\n", g.frames, left_out,
             (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6, open - rest, open);
     return 1;
 }
 #else
+int rsx_draw_engine_builds_open(void) { return 0; }
 static int eng_frame_held(void) { return 0; }
 static int eng_async_on(void) { return 0; }
 static void eng_pipe_stop(void) {}
@@ -7145,6 +7202,7 @@ void rsx_draw_engine_shutdown(void)
     eng_set_free(&s_um_set);
     eng_set_free(&s_rs_set);
     memset(s_pipe_fast, 0, sizeof s_pipe_fast);
+    s_tex_old.n = 0;
     s_targets_gen++;
     s_tex_gen++;
     s_vpi.valid = 0;

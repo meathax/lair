@@ -83,6 +83,9 @@ static void title_defaults(void)
      * shown. Without the wait the RSX runs ahead, the game's frame queue overflows and every fourth frame waits a second. */
     lair_default_env("GCM_SEMA_ACQUIRE", "1");
     lair_default_env("GCM_WAITFLIP_PPU", "0");
+    /* The water's waves and normals are computed into square textures of up to 512, level by level: at the game's size
+     * whatever the picture's, or the small levels no longer fit the large ones. */
+    lair_default_env("RSX_SCALE_SQUARE", "512");
     /* This player calls EndSeq itself. Loading can pause a film for seconds.
      * An idle drain then flushes the decoder's reference frames mid-sequence,
      * leaving the player waiting for a picture that can no longer be decoded. */

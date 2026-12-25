@@ -124,7 +124,12 @@ static bool xinput_read(int port, Raw* r)
 /* --- keyboard and mouse ------------------------------------------------------------ */
 static bool focused(void) { DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid); return pid == GetCurrentProcessId(); }
 
+#ifdef LAIR_DEV      /* "front 1" / "front 0" in tune.txt: the window is in front, or not, whatever the desktop says */
+float lair_tune(const char* name, float value);
+bool lair_host_focused(void) { const int f = (int)lair_tune("front", -1); return f < 0 ? focused() : f > 0; }
+#else
 bool lair_host_focused(void) { return focused(); }
+#endif
 static bool down(int vk) { return vk > 0 && vk < 255 && (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
 static Raw keys_read(void)

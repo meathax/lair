@@ -27,10 +27,23 @@ set(PS3RECOMP_DEBUG_INFO ${LAIR_DEV} CACHE BOOL "" FORCE)
 set(PS3RECOMP_X86_LEVEL "${LAIR_X86_LEVEL}" CACHE STRING "" FORCE)
 # Keep the build machine's paths out of the binary.
 add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/clang:-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=.>")
+# Profile-guided build (scripts/pgo.sh): GEN counts what runs, a .profdata file made from that lays the hot code out together.
+set(LAIR_PGO "" CACHE STRING "empty, GEN, or the path of a .profdata file")
+if(LAIR_PGO STREQUAL "GEN")
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-generate>")
+    add_compile_definitions(LAIR_PGO_GEN)
+    get_filename_component(LLVM_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    file(GLOB LLVM_RT "${LLVM_BIN}/../lib/clang/*/lib/windows")
+    link_directories(${LLVM_RT})
+elseif(LAIR_PGO)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-use=${LAIR_PGO}>")
+endif()
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/sdk" EXCLUDE_FROM_ALL)
 target_compile_options(ps3recomp_runtime PRIVATE /w)
 # SPU code runs with the SPU's own rounding (toward zero), so its float instructions are the host's (runtime/spu/spu_helpers.h).
 target_compile_definitions(ps3recomp_runtime PRIVATE SPU_FLOAT_MXCSR)
+# The big levels use several thousand textures; a smaller cache decodes them again every frame.
+target_compile_definitions(ps3recomp_runtime PRIVATE RSX_DRAW_ENGINE_TEXTURE_CACHE=8192)
 set_property(SOURCE "${PS3RECOMP_DIR}/runtime/spu/spu_channels.c" "${PS3RECOMP_DIR}/runtime/spu/spu_interp.c"
     TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY COMPILE_OPTIONS /clang:-frounding-math)
 

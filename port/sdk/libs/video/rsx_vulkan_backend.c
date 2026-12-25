@@ -2504,7 +2504,7 @@ static void vk_cb_present(void* ud, u32 buffer_id)
  * Pipelines, draws and textures are the next stages; until then
  * pipeline_create reports 0, which the engine caches as "cannot build".
  * -------------------------------------------------------------------------*/
-#define VK_ENG_MAX_OBJ 2048          /* the engine's texture cache is 1024 */
+#define VK_ENG_MAX_OBJ (1024 + RSX_DRAW_ENGINE_TEXTURE_CACHE)
 
 enum { VK_ENG_FREE = 0, VK_ENG_COLOR, VK_ENG_DEPTH, VK_ENG_TEXTURE, VK_ENG_VIEW };
 

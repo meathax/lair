@@ -752,7 +752,7 @@ static int spu_split(void) { static int v = -1; if (v < 0) { const char* e = get
  * goes in with a compare-and-swap, so a store to the same doubleword that the
  * compare missed fails the PUTLLC, as it must. Returns 0 for that failure. */
 void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
-__attribute__((target("cx16"))) static int spu_line_commit(uint8_t* mem, const uint8_t* old, const uint8_t* now, uint32_t ea)
+__attribute__((noinline, target("cx16"))) static int spu_line_commit(uint8_t* mem, const uint8_t* old, const uint8_t* now, uint32_t ea)
 {
     uint64_t o[MFC_ATOMIC_LINE / 8], n[MFC_ATOMIC_LINE / 8];
     uint64_t* m = (uint64_t*)mem; int first = 1;

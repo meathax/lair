@@ -71,7 +71,7 @@
 #define CALL0(o, m)     ((o)->lpVtbl->m((o)))
 #define RELEASE(p)      do { if (p) { (p)->lpVtbl->Release(p); (p) = NULL; } } while (0)
 
-#define ENG_MAX_OBJECTS   4096
+#define ENG_MAX_OBJECTS   (4096 + 2 * RSX_DRAW_ENGINE_TEXTURE_CACHE)   /* the textures, as many retired ones, the targets and snapshots */
 #define ENG_HELPER_CONSTANTS 8   /* the helper passes' root constants (b0) */
 #define ENG_MAX_PIPES     4096
 #define ENG_MAX_RECORDS   8192
@@ -2209,11 +2209,14 @@ static void pso_build(const EngPsoRec* rec)
     }
 }
 
+int rsx_draw_engine_builds_open(void);   /* rsx_draw_engine.c */
 static DWORD WINAPI pso_prewarm_worker(LPVOID arg)
 {
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     for (;;) {
+        /* What a scene on the screen is waiting for goes first: the driver builds a few at a time, whoever asks. */
+        while (!s_pso_quit && rsx_draw_engine_builds_open()) Sleep(4);
         if (s_pso_quit) break;
         const LONG i = InterlockedIncrement(&s_pso_next) - 1;
         if (i >= (LONG)s_pso_list_n) break;
