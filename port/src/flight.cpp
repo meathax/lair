@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
 
 void func_0017F63C_lifted(ppu_context* ctx);
 
@@ -44,12 +45,14 @@ static float limit(float v, float m) { return v < -m ? -m : v > m ? m : v; }
 /* A value of the level's flight settings, changed once; a level that loads its own again gets changed again. */
 static void scaled(uint32_t ea, float factor)
 {
-    static struct { uint32_t ea; float ours, base; } s[16]; int i = 0;
-    while (i < 16 && s[i].ea && s[i].ea != ea) i++;
-    if (i == 16) return;
+    /* A level can get a new settings address on every visit. Keep the original
+     * for each address so returning to an old one never compounds the scale. */
+    struct Rate { float ours, base; };
+    static std::unordered_map<uint32_t, Rate> rates;
+    Rate& rate = rates[ea];
     const float v = g_rf(ea);
-    if (s[i].ea != ea || v != s[i].ours) { s[i].ea = ea; s[i].base = v; }
-    s[i].ours = s[i].base * factor; g_wf(ea, s[i].ours);
+    if (v != rate.ours) rate.base = v;
+    rate.ours = rate.base * factor; g_wf(ea, rate.ours);
 }
 
 /* func_0017F63C(flight controller, &, &): steering, thrust and drag of one frame.

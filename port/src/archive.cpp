@@ -13,37 +13,74 @@ static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 1
 static uint32_t be16(const uint8_t* p) { return (uint32_t)p[0] << 8 | p[1]; }
 
 static std::mutex s_mu;
-static FILE* s_f; static std::vector<uint8_t> s_index; static uint32_t s_count;
+static FILE* s_f; static std::vector<uint8_t> s_index;
+
+static uint64_t offset(const uint8_t* e) { return (uint64_t)be32(e + 8) << 32 | be32(e + 12); }
+
+/* Read just the directory, including its names. The archive itself is over 9 GB. */
+static bool read_index(FILE* f, std::vector<uint8_t>& index)
+{
+    if (_fseeki64(f, 0, SEEK_END)) return false;
+    const auto length = _ftelli64(f);
+    uint8_t h[16];
+    if (length < 16 || _fseeki64(f, 0, SEEK_SET) || fread(h, 1, sizeof h, f) != sizeof h) return false;
+    const uint32_t size = be32(h), count = be32(h + 4);
+    if (!count || count > 200000 || size > 16u << 20 || size > length || size <= 16 + count * 24) return false;
+    index.resize(size);
+    memcpy(index.data(), h, sizeof h);
+    if (fread(index.data() + 16, 1, size - 16, f) != size - 16) return false;
+    size_t names_end = size;
+    while (names_end && index[names_end - 1]) names_end--;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t* e = index.data() + 16 + i * 24;
+        const uint32_t name = be32(e), packed = be32(e + 20);
+        const uint64_t off = offset(e);
+        if (name < 16 + count * 24 || name >= names_end || !index[name]) return false;
+        if (off < size || off > (uint64_t)length || (packed ? packed : be32(e + 16)) > (uint64_t)length - off) return false;
+    }
+    return true;
+}
+
+bool lair_archive_valid(const wchar_t* path)
+{
+    FILE* f = _wfopen(path, L"rb"); if (!f) return false;
+    std::vector<uint8_t> index;
+    const bool ok = read_index(f, index);
+    fclose(f);
+    return ok;
+}
 
 static bool open_archive(void)
 {
     if (s_f) return true;
-    s_f = fopen((std::string(ppu_vfs_root ? ppu_vfs_root : ".") + "/PS3_GAME/USRDIR/data/shipRes.dat").c_str(), "rb");
-    uint8_t h[16];
-    if (!s_f || fread(h, 1, 16, s_f) != 16 || (s_count = be32(h + 4)) - 1 > 200000) { if (s_f) fclose(s_f); s_f = NULL; return false; }
-    uint8_t first[4]; if (fread(first, 1, 4, s_f) != 4) return false;
-    s_index.resize((size_t)s_count * 24 + 1200000);                            /* entries and names */
-    _fseeki64(s_f, 16, SEEK_SET); s_index.resize(fread(s_index.data(), 1, s_index.size(), s_f)); s_index.push_back(0);
-    return s_index.size() > (size_t)s_count * 24;
+    FILE* f = fopen((std::string(ppu_vfs_root ? ppu_vfs_root : ".") + "/PS3_GAME/USRDIR/data/shipRes.dat").c_str(), "rb");
+    if (!f) return false;
+    if (!read_index(f, s_index)) { fclose(f); return false; }
+    s_f = f;
+    return true;
 }
 
 bool lair_res(const char* name, std::vector<uint8_t>* out)
 {
     std::lock_guard<std::mutex> lk(s_mu);
     if (!open_archive()) return false;
-    for (uint32_t i = 0; i < s_count; i++) {
-        const uint8_t* e = s_index.data() + 24 * (size_t)i; const size_t at = (size_t)be32(e) - 16;
-        if (at >= s_index.size() || _stricmp((const char*)s_index.data() + at, name)) continue;
-        const uint64_t off = (uint64_t)be32(e + 8) << 32 | be32(e + 12); const uint32_t size = be32(e + 16), packed = be32(e + 20);
+    const uint32_t count = be32(s_index.data() + 4);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t* e = s_index.data() + 16 + 24 * i;
+        if (_stricmp((const char*)s_index.data() + be32(e), name)) continue;
+        const uint64_t off = offset(e); const uint32_t size = be32(e + 16), packed = be32(e + 20);
         if (size > 64u << 20 || packed > 64u << 20) return false;
         std::vector<uint8_t> in(packed ? packed : size);
         if (_fseeki64(s_f, (long long)off, SEEK_SET) || fread(in.data(), 1, in.size(), s_f) != in.size()) return false;
         if (!packed) { out->swap(in); return true; }
         if (in.size() < 26 || memcmp(in.data(), "RCMP", 4)) return false;
-        out->resize(size); z_stream z = {}; z.next_in = in.data() + 24; z.avail_in = (uInt)in.size() - 24; z.next_out = out->data(); z.avail_out = size;
+        std::vector<uint8_t> decoded(size);
+        z_stream z = {}; z.next_in = in.data() + 24; z.avail_in = (uInt)in.size() - 24; z.next_out = decoded.data(); z.avail_out = size;
         if (inflateInit(&z) != Z_OK) return false;
         const int r = inflate(&z, Z_FINISH); inflateEnd(&z);
-        return r == Z_STREAM_END || !z.avail_out;
+        if (r != Z_STREAM_END || z.total_out != size) return false;
+        out->swap(decoded);
+        return true;
     }
     return false;
 }

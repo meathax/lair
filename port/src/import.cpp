@@ -1,4 +1,5 @@
 #include "import.h"
+#include "archive.h"
 #include <windows.h>
 #include <bcrypt.h>
 #include <tlhelp32.h>
@@ -103,11 +104,15 @@ static bool list_image(ImportDisc* d, std::string* why)
         ImportFile file; bool more = false;
         for (size_t p = 0; p < dir.size;) {
             const uint32_t n = b[p]; if (!n) { p = (p / SECTOR + 1) * SECTOR; continue; }
-            if (n < 34 || p + n > b.size() || 33u + b[p + 32] > n) { pressed = dir.path.empty() ? false : true; todo.clear(); break; }
+            if (n < 34 || p + n > dir.size || 33u + b[p + 32] > n) {
+                if (dir.path.empty()) { *why = "The image is damaged."; return false; }
+                pressed = true; todo.clear(); break;
+            }
             const uint8_t* r = &b[p]; p += n; const uint32_t len = r[32], at = le32(r + 2), bytes = le32(r + 10); if (len == 1 && r[33] <= 1) continue;
             std::wstring name; if (wide) for (uint32_t i = 0; i + 1 < len; i += 2) name += (wchar_t)(r[33 + i] << 8 | r[34 + i]); else for (uint32_t i = 0; i < len; i++) name += (wchar_t)r[33 + i];
             if (const size_t semi = name.find(L';'); semi != std::wstring::npos) name.resize(semi);
-            if (name.empty() || name == L"." || name == L".." || name.find_first_of(L"/\\:*?\"<>|") != std::wstring::npos) { *why = "The image is damaged."; return false; }
+            if (name.empty() || name == L"." || name == L".." || name.find(L'\0') != std::wstring::npos || name.find_first_of(L"/\\:*?\"<>|") != std::wstring::npos ||
+                (more && (name != fs::path(file.path).filename() || (r[25] & 2)))) { *why = "The image is damaged."; return false; }
             const std::wstring path = dir.path.empty() ? name : dir.path + L"/" + name;
             if (r[25] & 2) { todo.push_back({ path, at, bytes }); continue; }
             if (!more) { file = ImportFile(); file.path = path; }
@@ -115,6 +120,7 @@ static bool list_image(ImportDisc* d, std::string* why)
             file.at.push_back({ (uint64_t)at * SECTOR, bytes }); file.size += bytes; more = (r[25] & 0x80) != 0;
             if (!more) d->files.push_back(file);
         }
+        if (more && !pressed) { *why = "The image is missing part of a file."; return false; }
     }
     if (pressed) { *why = "locked"; return false; }
     return true;
@@ -123,12 +129,16 @@ static bool list_image(ImportDisc* d, std::string* why)
 static bool list_folder(ImportDisc* d, std::string* why)
 {
     std::error_code ec; const fs::path root = d->source;
-    for (fs::recursive_directory_iterator i(root / L"PS3_GAME", fs::directory_options::skip_permission_denied, ec), e; !ec && i != e; i.increment(ec)) {
-        if (!i->is_regular_file(ec)) continue;
-        ImportFile f; f.from = i->path(); f.path = fs::path(L"PS3_GAME" / f.from.lexically_relative(root / L"PS3_GAME")).generic_wstring(); f.size = i->file_size(ec); d->files.push_back(f);
+    for (fs::recursive_directory_iterator i(root / L"PS3_GAME", ec), e; !ec && i != e; i.increment(ec)) {
+        if (!i->is_regular_file(ec)) { if (ec) break; continue; }
+        ImportFile f; f.from = i->path(); f.path = f.from.lexically_relative(root).generic_wstring();
+        f.size = i->file_size(ec); if (ec) break;
+        d->files.push_back(f);
     }
+    if (ec) { *why = "Some of the game's files could not be read."; return false; }
     if (d->files.empty()) { *why = "There is no game in this folder. Choose the one that holds PS3_GAME."; return false; }
     if (fs::exists(root / L"PS3_DISC.SFB", ec)) { ImportFile f; f.from = root / L"PS3_DISC.SFB"; f.path = L"PS3_DISC.SFB"; f.size = fs::file_size(f.from, ec); d->files.push_back(f); }
+    if (ec) { *why = "The disc information file could not be read."; return false; }
     return true;
 }
 
@@ -156,6 +166,13 @@ static std::string sfo(const std::vector<uint8_t>& d, const char* key)
     return "";
 }
 
+static std::string title_id(const std::vector<uint8_t>& info)
+{
+    auto id = sfo(info, "TITLE_ID");
+    id.erase(std::remove(id.begin(), id.end(), '-'), id.end());
+    return id;
+}
+
 /* The key of an encrypted image, beside it: 16 bytes, or 32 hexadecimal digits, in NAME.dkey / NAME.key. */
 static bool image_key(ImportDisc* d)
 {
@@ -175,9 +192,11 @@ bool import_open(const fs::path& source, ImportDisc* d, std::string* why)
     static const char* const locked = "This image is still encrypted. Put its key file (.dkey) beside it under the same name, or choose a decrypted image.";
     *d = ImportDisc(); d->source = source; std::error_code ec;
     if (fs::is_directory(source, ec)) {
-        for (fs::path p = source; !fs::is_directory(d->source / L"PS3_GAME", ec); p = p.parent_path()) {      /* a folder inside it will do as well */
-            if (p == p.parent_path()) { *why = "There is no game in this folder. Choose the one that holds PS3_GAME."; return false; }
-            d->source = p;
+        d->source = fs::absolute(source, ec);
+        while (!fs::is_directory(d->source / L"PS3_GAME", ec)) {      /* a folder inside it will do as well */
+            const auto parent = d->source.parent_path();
+            if (parent == d->source) { *why = "There is no game in this folder. Choose the one that holds PS3_GAME."; return false; }
+            d->source = parent;
         }
         if (!list_folder(d, why)) return false;
     } else {
@@ -192,18 +211,19 @@ bool import_open(const fs::path& source, ImportDisc* d, std::string* why)
     const ImportFile *s = find(*d, SFO), *b, *big; std::vector<uint8_t> t;
     if (!s) { *why = "This is not a PlayStation 3 disc of Lair."; return false; }
     if (!get(*d, *s, &t)) { *why = "The disc's files could not be read."; return false; }
-    std::string id = sfo(t, "TITLE_ID");
+    std::string id = title_id(t);
     if (d->image && d->key.empty() && id.empty()) {              /* the folders are open, the files are not */
         d->files.clear(); if (d->plain.empty() || !image_key(d) || !list_image(d, why)) { *why = locked; return false; }
         s = find(*d, SFO); if (!s || !get(*d, *s, &t)) { *why = locked; return false; }
-        id = sfo(t, "TITLE_ID"); if (id.empty()) { *why = "The key file beside this image does not open it."; return false; }
+        id = title_id(t); if (id.empty()) { *why = "The key file beside this image does not open it."; return false; }
     }
-    id.erase(std::remove(id.begin(), id.end(), '-'), id.end());
     if (id != TITLE) {
         const std::string name = sfo(t, "TITLE");
         *why = name == "Lair" ? "This is Lair, but another edition (" + id + "). The port is made from the American disc, BCUS98112." : "This is another game" + (name.empty() ? std::string() : ": " + name) + "."; return false;
     }
-    b = find(*d, BOOT); big = find(*d, BIG); if (!b || !big) { *why = "The game's files are not complete."; return false; }
+    b = find(*d, BOOT); big = find(*d, BIG);
+    if (!b || !b->size || !big || !big->size) { *why = "The game's files are not complete."; return false; }
+    if (!d->image && !lair_archive_valid(big->from.c_str())) { *why = "The game's shipRes.dat is incomplete or damaged."; return false; }
     d->files.erase(std::remove_if(d->files.begin(), d->files.end(), [](const ImportFile& f) { return _wcsnicmp(f.path.c_str(), L"PS3_GAME/", 9) && _wcsicmp(f.path.c_str(), L"PS3_DISC.SFB"); }), d->files.end());   /* (not the console's system update) */
     for (const auto& f : d->files) d->total += f.size;
     return true;
@@ -214,7 +234,10 @@ bool import_open(const fs::path& source, ImportDisc* d, std::string* why)
 static bool save_elf(const fs::path& data, const std::vector<uint8_t>& d, std::string* why)
 {
     const fs::path part = data / L"EBOOT.part"; { File f(part, true); if (!f || !f.write(d.data(), d.size())) { *why = "Could not write to the folder of the game. Move Lair to a folder of your own and try again."; return false; } }
-    return MoveFileExW(part.c_str(), (data / L"EBOOT.elf").c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (MoveFileExW(part.c_str(), (data / L"EBOOT.elf").c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    *why = "Could not install EBOOT.elf. Close programs using it and try again.";
+    DeleteFileW(part.c_str());
+    return false;
 }
 
 static std::vector<fs::path> find_rpcs3(const fs::path& near_to)
@@ -268,10 +291,16 @@ bool import_program(const fs::path& data, const ImportDisc& d, const fs::path& h
 
 /* --- all the files ---------------------------------------------------------------------------------------------------------- */
 
+static bool disc_ready(const fs::path& disc)
+{
+    std::vector<uint8_t> info;
+    return slurp(disc / SFO, &info) && title_id(info) == TITLE && lair_archive_valid((disc / BIG).c_str());
+}
+
 bool import_ready(const fs::path& data)
 {
-    std::error_code ec;
-    return fs::file_size(data / L"EBOOT.elf", ec) == ELF_SIZE && !ec && fs::is_regular_file(data / L"disc" / BIG, ec) && fs::is_regular_file(data / L"disc" / SFO, ec);
+    std::vector<uint8_t> elf;
+    return disc_ready(data / L"disc") && slurp(data / L"EBOOT.elf", &elf, ELF_SIZE) && right_elf(elf);
 }
 
 /* One thread reads and opens, this one writes. */
@@ -308,8 +337,16 @@ static DWORD CALLBACK on_copy(LARGE_INTEGER, LARGE_INTEGER done, LARGE_INTEGER, 
 
 bool import_files(const fs::path& data, const ImportDisc& d, ImportProgress* p, std::string* why)
 {
-    std::error_code ec; const fs::path part = data / L"disc.part", disc = data / L"disc"; p->total = d.total; p->done = 0;
-    fs::remove_all(part, ec); fs::create_directories(part, ec); if (!fs::is_directory(part, ec)) { *why = "Could not write to the folder of the game. Move Lair to a folder of your own and try again."; return false; }
+    std::error_code ec; const fs::path disc = data / L"disc"; p->total = d.total; p->done = 0;
+    if (d.files.empty()) { *why = "There are no game files to install."; return false; }
+    /* An existing staging directory can be the user's source. Only clean up
+     * a directory that this invocation actually created. */
+    fs::path part = data / L"disc.part", previous = data / L"disc.previous";
+    for (unsigned i = 1; fs::exists(part, ec) || (!ec && fs::exists(previous, ec)); ++i) {
+        part = data / (L"disc.part." + std::to_wstring(i));
+        previous = data / (L"disc.previous." + std::to_wstring(i));
+    }
+    if (ec || !fs::create_directories(part, ec)) { *why = "Could not write to the folder of the game. Move Lair to a folder of your own and try again."; return false; }
     bool links = !d.image;                                 /* files on the same drive need no second copy */
     if (links) { const fs::path probe = part / L"probe"; links = CreateHardLinkW(probe.c_str(), d.files[0].from.c_str(), NULL) != 0; DeleteFileW(probe.c_str()); }
     if (!links) {
@@ -328,7 +365,18 @@ bool import_files(const fs::path& data, const ImportDisc& d, ImportProgress* p, 
         if (ok) p->done = before + f.size;
         if (p->cancel) { ok = false; why->clear(); }
     }
-    if (ok) { fs::remove_all(disc, ec); if (!MoveFileExW(part.c_str(), disc.c_str(), 0)) { ok = false; *why = "Could not finish the game's folder. Close other programs that use it and try again."; } }
+    if (ok && !disc_ready(part)) { ok = false; *why = "The copied PARAM.SFO or shipRes.dat is incomplete or damaged."; }
+    if (ok && p->cancel) { ok = false; why->clear(); }
+    if (ok) {
+        /* Keep the old installation until the complete replacement is in place. */
+        const bool replacing = fs::exists(disc, ec);
+        if (ec || (replacing && !MoveFileExW(disc.c_str(), previous.c_str(), 0))) ok = false;
+        else if (!MoveFileExW(part.c_str(), disc.c_str(), 0)) {
+            if (replacing) MoveFileExW(previous.c_str(), disc.c_str(), 0);
+            ok = false;
+        } else if (replacing) fs::remove_all(previous, ec);
+        if (!ok) *why = "Could not finish the game's folder. Close other programs that use it and try again.";
+    }
     if (!ok) fs::remove_all(part, ec);
     return ok;
 }

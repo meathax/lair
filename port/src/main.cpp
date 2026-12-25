@@ -83,6 +83,10 @@ static void title_defaults(void)
      * shown. Without the wait the RSX runs ahead, the game's frame queue overflows and every fourth frame waits a second. */
     lair_default_env("GCM_SEMA_ACQUIRE", "1");
     lair_default_env("GCM_WAITFLIP_PPU", "0");
+    /* This player calls EndSeq itself. Loading can pause a film for seconds.
+     * An idle drain then flushes the decoder's reference frames mid-sequence,
+     * leaving the player waiting for a picture that can no longer be decoded. */
+    lair_default_env("VDEC_IDLE_DRAIN_MS", "0");
     /* The job manager polls its empty queues with the same line reads for as long as it is idle: that is not a hang. */
     lair_default_env("SPU_DMA_REPEAT_SECS", "1000000");
     /* Jobs are queued first and released by the queue's ready count once their buffers exist; a queue whose count is 0
@@ -150,7 +154,7 @@ int main(int argc, char** argv)
     ppu_vm_size = 0;                       /* every guest address is backed: no bounds check needed */
     if (!vm_base) return fail("Could not reserve memory for the game. Close other programs and try again.");
     const uint32_t entry = ppu_load_elf(elf.c_str());
-    if (!entry) return fail("The installed game files are missing or damaged. Delete the data folder and start Lair again to import the game.");
+    if (!entry) return fail("The game program could not be loaded. To reimport it, move data\\EBOOT.elf aside and restart Lair. Keep data\\save for your saved games.");
     vm_watch_init(vm_base, VM_SIZE);       /* from here on: the program's own loading is done */
     ppu_vfs_root = getenv("PS3_VFS_ROOT") ? getenv("PS3_VFS_ROOT") : ".";
     cellGame_init_from_paramsfo((std::string(ppu_vfs_root) + "/PS3_GAME/PARAM.SFO").c_str());

@@ -21,6 +21,7 @@ struct HostPad {
     int   kind;                    /* HK_*: the device touched last */
     uint8_t presses[H_BITS];       /* how often each button went down: a tap between two reads is not lost */
     uint32_t ui; uint8_t ui_presses[U_COUNT];      /* the same for a menu, bit 1 << U_* */
+    bool menu_input;               /* still using the menu or releasing its buttons */
 };
 
 void lair_host_input_start(void);

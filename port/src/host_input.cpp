@@ -219,6 +219,7 @@ static DWORD WINAPI input_thread(LPVOID)
         if (x) { s_xget = (XGet)GetProcAddress(x, "XInputGetState"); s_xset = (XSet)GetProcAddress(x, "XInputSetState"); }
     }
     int kind = HK_XBOX, active = 0; LONG sent = -1; uint64_t plug = 0, renew = 0; uint32_t before = 0, ui_before = 0;
+    bool menu_input = false;
     for (;; Sleep(2)) {
         const uint64_t now = GetTickCount64();
         Raw now_r = {}; now_r.kind = kind; bool have = false;
@@ -253,10 +254,17 @@ static DWORD WINAPI input_thread(LPVOID)
         shape(now_r.lx, now_r.ly, lair_set[S_DEADZONE], lair_set[S_CURVE]);
         shape(now_r.rx, now_r.ry, lair_set[S_DEADZONE], lair_set[S_CURVE]);
         if (now_r.lt < .06f) now_r.lt = 0; if (now_r.rt < .06f) now_r.rt = 0;
-        const uint32_t went = now_r.b & ~before, ui_went = now_r.ui & ~ui_before; before = now_r.b; ui_before = now_r.ui;
+        /* A paused context may not read the pad at all until the menu closes.
+         * Don't queue menu presses for it to replay on the first resumed frame. */
+        const uint32_t ui_went = now_r.ui & ~ui_before; ui_before = now_r.ui;
+        const uint32_t ui = now_r.ui;
+        menu_input = lair_ui_open || (ui & (1u << U_TOGGLE)) || (menu_input && (ui || touched(now_r)));
+        if (menu_input) now_r = {};
+        const uint32_t went = now_r.b & ~before; before = now_r.b;
         AcquireSRWLockExclusive(&s_lock);
         s_pad.held = now_r.b; s_pad.lx = now_r.lx; s_pad.ly = now_r.ly; s_pad.rx = now_r.rx; s_pad.ry = now_r.ry; s_pad.lt = now_r.lt; s_pad.rt = now_r.rt; s_pad.kind = kind;
-        s_pad.ui = now_r.ui;
+        s_pad.ui = ui; s_pad.menu_input = menu_input;
+        if (menu_input) s_pad.mx = s_pad.my = 0;
         for (int i = 0; i < H_BITS; i++) if (went >> i & 1) s_pad.presses[i]++;
         for (int i = 0; i < U_COUNT; i++) if (ui_went >> i & 1) s_pad.ui_presses[i]++;
         ReleaseSRWLockExclusive(&s_lock);

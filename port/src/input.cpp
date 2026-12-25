@@ -27,19 +27,24 @@ void func_00355C70_lifted(ppu_context* ctx);
 
 static volatile LONG64 s_last_play = -10000;
 bool lair_in_play(void) { return (LONG64)GetTickCount64() - s_last_play < 250; }
+
+/* The main menu animates a dragon with the same 119 actions as a mission.
+ * GAMEstateLair +E2 is the __MainMenu__ flag (0002597C), +DC is set on
+ * victory or defeat (00024F44 / 00024D9C) and cleared on restart (000277D8). */
+static uint32_t active_mission()
+{
+    const uint32_t owner = g_r32(0xB52F8C - 0x7FD0), manager = owner ? g_r32(owner) : 0;
+    const uint32_t game = manager ? g_r32(manager + 0x50) : 0;
+    if (!game || g_r32(game) != 0x100E03A8 || vm_base[game + 0xE2] || vm_base[game + 0xDC]) return 0;
+    return game;
+}
 volatile long lair_ui_open = 0;        /* the PC settings menu is up: the game sees a pad nobody touches */
 
 static volatile LONG s_press; static volatile LONG64 s_press_until;
 void lair_press(uint32_t bits, int ms) { InterlockedExchange64(&s_press_until, (LONG64)GetTickCount64() + ms); InterlockedExchange(&s_press, (LONG)bits); }
 
 /* While a page of ours is up, and after it closes until the player has let go of everything, the game sees no input. */
-static bool away(const HostPad& h)
-{
-    static volatile bool drain;
-    if (lair_ui_open) { drain = true; return true; }
-    if (drain && h.held) return true;
-    return drain = false;
-}
+static bool away(const HostPad& h) { return lair_ui_open || h.menu_input; }
 
 /* --- the pad ------------------------------------------------------------------------------------------------------ */
 
@@ -62,8 +67,13 @@ void func_004627E4(ppu_context* ctx)
     const bool own = lair_camera_free(); HostPad h; if (own) { lair_host_pad_peek(&h); h.mx = h.my = 0; } else lair_host_pad(&h);
     static LARGE_INTEGER last, f; LARGE_INTEGER q; QueryPerformanceCounter(&q); if (!f.QuadPart) { QueryPerformanceFrequency(&f); last = q; }
     float dt = (float)((double)(q.QuadPart - last.QuadPart) / (double)f.QuadPart); last = q; if (dt < .002f) dt = .002f;
-    if (s_press) { if ((LONG64)GetTickCount64() < s_press_until) g_w32(out, g_r32(out) | (uint32_t)s_press); else InterlockedExchange(&s_press, 0); return; }
     static uint8_t seen[H_BITS];
+    if (s_press) {
+        memcpy(seen, h.presses, sizeof seen);
+        if ((LONG64)GetTickCount64() < s_press_until) g_w32(out, g_r32(out) | (uint32_t)s_press);
+        else InterlockedExchange(&s_press, 0);
+        return;
+    }
     if (away(h)) { memcpy(seen, h.presses, sizeof seen); return; }
 
     static const struct { uint32_t h, g; int press; } map[] = {
@@ -197,26 +207,37 @@ void func_0032F570(ppu_context* ctx)
     if (nodes && count && count < 400) log_bindings(obj, nodes, count);
 #endif
     func_0032F570_lifted(ctx);
+    const uint32_t game = active_mission();
+    const ULONGLONG t = GetTickCount64();
+    if (game) InterlockedExchange64(&s_last_play, (LONG64)t);
 #ifdef LAIR_DEV
     /* "win 1" (then 2, 3...) in tune.txt: the mission is won, by the game's own function, once the player has been in control for five seconds. */
-    static int won = 0; const int win = (int)TUNE("win", 0); static ULONGLONG since, last;
-    if (count == 119 || count == 39 || count == 16) {
-        const ULONGLONG t = GetTickCount64(); if (t - last > 300) since = t; last = t;
+    static int won = 0; static ULONGLONG since, last; static uint32_t mission;
+    if (!game || blocked || lair_ui_open) mission = 0;
+    else if (count == 119 || count == 39 || count == 16) {
+        if (game != mission || t - last > 300) since = t;
+        mission = game; last = t;
+        const int win = (int)TUNE("win", 0);
         if (win > won && t - since > (ULONGLONG)TUNE("winwait", 5000)) {
-            const uint32_t m = g_r32(g_r32(0xB52F8C - 0x7FD0)), game = m ? g_r32(m + 0x50) : 0; fprintf(stderr, "[win] game %08X\n", game);
-            if (game) { GuestCall h(ctx); h.gpr[1] -= 0x800; h.gpr[3] = game; func_00024F44(&h); }
-            won = win;
+            GuestCall h(ctx); h.gpr[1] -= 0x800; h.gpr[3] = game; func_00024F44(&h);
+            if (vm_base[game + 0xDC]) {
+                fprintf(stderr, "[win] game %08X level %.64s\n", game, (const char*)vm_base + game + 0x97);
+                won = win; mission = 0;
+            }
         }
     }
 #endif
-    InterlockedExchange64(&s_last_play, (LONG64)GetTickCount64());
     if (!hits) return;
 
     HostPad h; lair_host_pad_peek(&h);
     Context* c = context(obj, h); c->used = GetTickCount64();
     uint32_t held = h.held, went = 0;
     for (int i = 0; i < H_BITS; i++) if (c->seen[i] != h.presses[i]) { c->seen[i] = h.presses[i]; held |= 1u << i; went |= 1u << i; }
-    if (away(h)) { held = went = 0; h.lt = h.rt = 0; }
+    const bool muted = away(h);
+    if (muted) {
+        held = went = 0; h.lx = h.ly = h.lt = h.rt = 0;
+        c->side = 0; c->move = 0; memset(c->late, 0, sizeof c->late);
+    }
 
     /* R1: dash; with the stick held to a side, dodge that way (in flight only). */
     bool ground = false; for (int i = 0; i < hits; i++) if (!strcmp(hit[i].rule->name, "lungeSensor")) ground = true;
@@ -235,7 +256,7 @@ void func_0032F570(ppu_context* ctx)
     if (held & H_RIGHT) held |= V_DODGE_R;
     if ((held & (H_L3 | H_R3)) == H_L3) held |= V_TURN;
     if ((held & (H_LT | H_RT)) == (H_LT | H_RT)) { held |= V_LAND; held &= ~(uint32_t)H_RT; }      /* both triggers: hover, land, take off */
-    const uint32_t flight = !ground && lair_set[S_CONTROLS] ? lair_flight_controller() : 0;
+    const uint32_t flight = !muted && !ground && lair_set[S_CONTROLS] ? lair_flight_controller() : 0;
     const bool original = !lair_set[S_CONTROLS];                          /* as on PS3: both triggers brake, Cross alone flaps, a press a beat */
     if (original) { if (h.rt > h.lt) h.lt = h.rt; held &= ~(uint32_t)H_RT; }
 
@@ -246,7 +267,7 @@ void func_0032F570(ppu_context* ctx)
             const uint32_t m = nodes + child * 0x50; g_w32(m + 0x28, 0); if (g_r32(m) == 3) g_w32(m + 0x2C, 0);
         }
         uint8_t on = r.kind == 1 ? h.lt > .1f : (held & r.mask) != 0, edge = 0;
-        if (r.name[0] == 'L' && !strcmp(r.name, "LockTarget")) on = lair_lock_button(ctx, on, (went & r.mask) != 0);
+        if (!muted && r.name[0] == 'L' && !strcmp(r.name, "LockTarget")) on = lair_lock_button(ctx, on, (went & r.mask) != 0);
         if (on && !hit[i].was) { if (blocked) on = 0; else edge = 1; }
         if (r.mask == (H_A | H_RT) && r.name[0] == 'F' && !original) {                 /* one press is one beat of the wings: held, they go on beating */
             if (edge) c->flap = c->used; else if (on && c->used - c->flap > (uint64_t)TUNE("flapevery", 480)) on = 0;
