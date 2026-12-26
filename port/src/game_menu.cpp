@@ -59,11 +59,54 @@ static void skip_logos(uint32_t top)
     g_wf(value + 0xC, 0); fprintf(stderr, "[menu] MainIntro: film skipped\n");
 }
 
+/* Let Select take the game's normal exit from a film, including on the first viewing. */
+static void film_controls(ppu_context* ctx, const char* name, uint32_t top)
+{
+    if (!_stricmp(name, "MainIntro")) {
+        if (lair_set[S_SKIP_INTRO]) { skip_logos(top); return; }
+        /* Stop the trailer immediately. Its OnValueChange stack still waits for the main menu to finish loading. */
+        const uint32_t delay = node_find(top, "Bvr: input delay 10 seconds");
+        if (const uint32_t duration = delay ? node_var(delay, "igui_CommonBehavior.Duration") : 0) g_wf(duration + 0xC, 0);
+        const uint32_t button = node_find(top, "Btn: Skip");
+        const uint32_t select = button ? node_child(button) : 0;
+        const uint32_t fade = select ? node_sibling(node_child(select), "igui_Behavior_Attrib_Color") : 0;
+        if (fade) g_w32(select + 0xC, fade);
+        return;
+    }
+    if (!_stricmp(name, "HUD") || !_stricmp(name, "HUD_720") || !_stricmp(name, "HUD_480")) {
+        uint32_t stack = 0;
+        const uint32_t gate = node_find(top, "Bvr: if value vid skippable != 0", nullptr, &stack);
+        if (stack && node_child(stack) == gate && node_next(gate)) g_w32(stack + 0xC, node_next(gate));
+        return;
+    }
+
+    /* Extras and the credits listen for Back only. Keep Back and give Select the same action. */
+    static const char* const players[] = { "TemplateVideoPlayer", "VideoPlayerChicken", "VideoPlayerHotCoffee", "Credits", "TemplateCreditsScreen" };
+    static NodePool pools[_countof(players) + 1];
+    size_t i = 0;
+    while (i < _countof(players) && _stricmp(name, players[i])) ++i;
+    if (i == _countof(players) && _strnicmp(name, "Credits_", 8)) return;
+    const uint32_t back = node_find(top, "Action: OnBack");
+    const uint32_t stack = back ? back : node_find(top, "Action: On Back");
+    if (!stack || node_find(top, "Action: Film Select")) return;
+    NodePool& pool = pools[i];
+    if (!pool.begin(ctx, 0x800)) return;
+    const uint32_t select = pool.copy(stack);
+    const uint32_t event = select ? node_var(select, "EventType") : 0;
+    if (!event) return;
+    const uint32_t first = node_child(select);
+    const uint32_t value = first ? node_var(first, "GameValue") : 0;
+    if (value && g_is(g_r32(value + 0xC), "Value: CreditsSkippable")) g_w32(select + 0xC, node_next(first));
+    g_w32(select + 4, pool.text("Action: Film Select"));
+    g_w32(event + 0xC, pool.text("OnSelect"));
+    node_after(stack, select);
+}
+
 static void patch(ppu_context* ctx, const char* name, uint32_t root)
 {
     static const char* const menus[MENUS] = { "Pause", "PauseOptions", "Options", "Main" };
     int m = 0; std::string n(name); if (const size_t dot = n.find('.'); dot != std::string::npos) n.resize(dot);
-    if (root && lair_set[S_SKIP_INTRO] && !_stricmp(n.c_str(), "MainIntro")) skip_logos(g_r32(root + 0x84));
+    if (root) film_controls(ctx, n.c_str(), g_r32(root + 0x84));
     if (root) lair_prompt_layout(ctx, n.c_str(), g_r32(root + 0x84));
     while (m < MENUS && _stricmp(n.c_str(), menus[m])) m++;
     if (m == MENUS || !root || node_find(g_r32(root + 0x84), "Btn: PC Settings") || node_find(g_r32(root + 0x84), "Btn: Quit")) return;

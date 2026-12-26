@@ -11,6 +11,8 @@ Graphics are drawn with Direct3D 12.
 
 **F1**, or both sticks pressed (L3+R3), opens PC SETTINGS. It is also in the options menu and the pause menu.
 
+Press **A (Cross)** or **Enter** to skip a cinematic, even on the first viewing. The next scene may still need time to load.
+
 | In flight | Controller | Keyboard and mouse |
 |---|---|---|
 | Steer | Left stick | W A S D, or the mouse |

@@ -51,6 +51,55 @@ static bool away(const HostPad& h) { return lair_ui_open || h.menu_input; }
 /* func_004627C0(port): has this pad a motion sensor? */
 void func_004627C0(ppu_context* ctx) { ctx->gpr[3] = 0; }
 
+/* The main menu also runs videos as backgrounds. Only the full-screen players take a fixed
+ * confirm button in addition to the player's own Cross binding. */
+static bool playing_film()
+{
+    const uint32_t manager = g_r32(g_r32(0xB52F8C - 0x7FD0)), video = manager ? g_r32(manager + 0x5C) : 0;
+    if (video && g_r32(video + 4) == 4) return true;      /* 0003C2C0: Screen: Video is up */
+    const uint32_t player = g_r32(g_r32(0xB5B0EC)), stream = player ? g_r32(player + 0x20) : 0;
+    if (!stream) return false;
+    const char* name = (const char*)vm_base + stream + 0x1D;    /* 006E7A88, 006E88CC */
+    static const char* const films[] = { "video/thx_trailer_video", "video/docu_part", "video/e32006trailer_", "video/tgs2005_", "video/chicken_code", "video/hotcoffee" };
+    for (const char* film : films) if (!_strnicmp(name, film, strlen(film))) return true;
+    return false;
+}
+
+/* The two real-time scene players test the pad's pressed bits (+74) after their own timers and replay checks.
+ * Open those gates on the press, leaving the actual skip, script callbacks and camera restoration to the game.
+ * Interactive finishing moves have a separate player. */
+static void scene_input(uint32_t pad, const HostPad& h)
+{
+    static uint8_t seen, cross;
+    static uint32_t pending_mini;
+    /* A mapped press is already on its way through the timer thread. Don't send it twice. */
+    const bool confirm = h.ui_presses[U_OK] != seen && h.presses[0] == cross;
+    seen = h.ui_presses[U_OK]; cross = h.presses[0];
+    const uint32_t pressed = g_r32(pad + 0x74);
+    if (away(h) || s_press) { pending_mini = 0; return; }
+    if (!confirm && !(pressed & PS_CROSS) && !pending_mini) return;
+
+    const uint32_t mini = g_r32(0xB51CCC);               /* 003B2954, 002C5014 */
+    /* A mini scene spends four ticks setting up its camera. 002C4FBC starts it on the last one.
+     * Carry an early tap only as far as that same queued scene. */
+    const uint32_t queued = mini && g_r32(mini + 0xA0) ? g_r32(mini + 0xA4) : 0;
+    const bool buffered = pending_mini && pending_mini == queued;
+    pending_mini = 0;
+    if (!buffered && !confirm && !(pressed & PS_CROSS)) return;
+
+    const uint32_t igc = g_r32(g_r32(0xB5A274));         /* 00685BD8, 00686888 */
+    if (igc && vm_base[igc] && g_r32(igc + 0x1C)) {
+        if (buffered) return;
+        g_wf(igc + 0x40, 0);
+        vm_base[igc + 0x44] = 1;
+    } else if (mini && (vm_base[mini] || queued)) {
+        if (queued && g_r32(mini + 0xA0) > 1) { pending_mini = queued; return; }
+        g_wf(mini + 0xBC, 0);
+        vm_base[mini + 0xC4] = 1;
+    } else if (!confirm || !playing_film()) return;
+    if (confirm || buffered) g_w32(pad + 0x74, pressed | PS_CROSS);
+}
+
 /* func_0045C9C4(pad): once a frame the game takes over (to +70) what its timer thread read last (+0); +E0 is the port. The left
  * stick is read again here: the timer's value is up to 10 ms old, by a different amount each frame. */
 static volatile LONG s_taken;
@@ -61,7 +110,9 @@ void func_0045C9C4(ppu_context* ctx)
     func_0045C9C4_lifted(ctx);
     if (g_r32(pad + 0xE0)) return;
     InterlockedIncrement(&s_taken);
-    HostPad h; lair_host_pad_peek(&h); if (s_press || away(h)) return;
+    HostPad h; lair_host_pad_peek(&h);
+    scene_input(pad, h);
+    if (s_press || away(h)) return;
     g_wf(pad + 0x78, h.lx); g_wf(pad + 0x7C, h.ly);
 }
 
