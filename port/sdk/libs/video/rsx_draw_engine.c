@@ -223,6 +223,7 @@ static struct {
     u32 n_surfaces;
     eng_zdepth zdepths[ENG_MAX_ZDEPTHS];
     u32 n_zdepths;
+    struct { u32 src, dst, frame; u64 writes; } depth_copy;
     eng_texture textures[ENG_MAX_TEXTURES];
     u32 n_textures;
     eng_pipeline pipelines[ENG_MAX_PIPELINES];
@@ -1341,6 +1342,18 @@ static u32 eng_draw_zdepth(const rsx_dsp_surface* sf)
  * of 64, the dummy of a depth-only pass. */
 static u32 eng_draw_zdepth_for(const rsx_dsp_surface* sf, const rsx_be_render_state* rs)
 {
+    /* A full-screen resolve can write packed Z24S8 through a colour target,
+     * then bind those same bytes as depth for heat distortion. The host's
+     * separate depth target there is empty. For read-only tests borrow the
+     * original depth while both sides of the copy are still current. */
+    if (g.depth_copy.writes && g.depth_copy.frame == g.frames &&
+        rs->depth_test && !rs->depth_write && !rs->stencil_enable && sf->depth_format == 2u) {
+        const eng_surface* dst = &g.surfaces[g.depth_copy.dst];
+        if (dst->writes == g.depth_copy.writes && dst->location == sf->zeta_location &&
+            dst->offset == sf->zeta_offset && dst->pitch == sf->zeta_pitch &&
+            dst->w == sf->clip_w && dst->h == sf->clip_h)
+            return g.depth_copy.src;
+    }
     const u32 sel = sf->color_target == CELL_GCM_SURFACE_TARGET_1 ? 1u : 0u;
     if (rs->depth_test || rs->depth_write || rs->stencil_enable || rs->depth_bounds_test ||
         sf->color_target == CELL_GCM_SURFACE_TARGET_NONE || sf->color_pitch[sel] == 64u ||
@@ -1436,6 +1449,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h, int shad
                        slot < g.n_zdepths && z->handle != 0);
     }
     s_targets_gen++;
+    if (slot == g.depth_copy.src) g.depth_copy.writes = 0;
     if (z->handle) g.be->depth_target_release(g.be->user, z->handle);
     if (z->snapshot && g.be->texture_release) g.be->texture_release(g.be->user, z->snapshot);
     if (z->packed && g.be->texture_release) g.be->texture_release(g.be->user, z->packed);
@@ -5406,7 +5420,7 @@ static u32 eng_level_chain(const rsx_dsp_texture* t, u32 s0)
 }
 
 static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
-                              u32 current_zslot,
+                              u32 current_zslot, u32* packed_src,
                               u32 textures[RSX_BE_MAX_TEXTURES],
                               rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES])
 {
@@ -5564,6 +5578,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                       if (!off && base_fmt == 0x85u) {
                           const u32 pk = eng_zdepth_packed(i, t.width, t.height);
                           if (pk) {
+                              if (mask == 1u && (t.remap & 0xFFFFu) == 0xAAE4u) *packed_src = i;
                               const u32 view = g.be->surface_view
                                   ? g.be->surface_view(g.be->user, pk, t.remap & 0xFFFFu, t.format) : 0;
                               textures[u] = view ? view : pk;
@@ -6120,7 +6135,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     rsx_be_sampler_desc vsamplers[RSX_BE_MAX_VERTEX_TEXTURES];
     memset(textures, 0, sizeof textures);      /* (a sampler is read for a unit in the mask alone) */
     memset(vtextures, 0, sizeof vtextures);
-    const u32 tex_mask = sink_bind_textures(targets, n_targets, zslot,
+    u32 packed_src = ENG_INVALID;
+    const u32 tex_mask = sink_bind_textures(targets, n_targets, zslot, &packed_src,
                                             textures, samplers);
     const u32 vtex_mask = sink_bind_vertex_textures(eng_vtex_mask(), vtextures,
                                                     vsamplers);
@@ -6626,7 +6642,27 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
           }
       } }
 
+    /* Recognise the two-sample resolve, not arbitrary shaders that sample
+     * depth as colour. The fragment program is TEX unit 0, MUL by c0. */
+    if (packed_src != ENG_INVALID && n_targets == 1 && n_draw == 3 &&
+        !rs->depth_test && !rs->stencil_enable && !rs->blend_enable && !rs->alpha_test_enable &&
+        rs->color_mask == 0x01010101u && rt_fmt == RSX_BE_FMT_R8G8B8A8 && g.fp_constants.count == 1) {
+        const eng_surface* dst = &g.surfaces[target];
+        const eng_zdepth* src = &g.zdepths[packed_src];
+        const float* c = (const float*)g.fp_constants.values[0];
+        const u8* fp; u32 size;
+        if (src->w == dst->w && src->h == dst->h && scissor[2] == dst->w && scissor[3] == dst->h &&
+            g.decoded_textures[0].width == 2u * dst->w && g.decoded_textures[0].height == dst->h &&
+            c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1 &&
+            eng_guest_programs(NULL, NULL, &fp, &size) && eng_fp_struct_id(fp, size) == 0x0c7b8f25e1dc8f4full) {
+            g.depth_copy.src = packed_src;
+            g.depth_copy.dst = target;
+            g.depth_copy.frame = g.frames;
+            g.depth_copy.writes = dst->writes;
+        }
+    }
     if (zslot != ENG_INVALID && rs->depth_test && rs->depth_write) {
+        g.depth_copy.writes = 0;
         /* New depth: any snapshot taken before this draw is stale. Only a
          * depth CLEAR used to invalidate them, so a title that never clears
          * a depth buffer between reads (Drakengard 3's battle areas) read a
@@ -6774,6 +6810,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
         }
         g.zdepths[zslot].cleared = 1;
         if (mask & RSX_CLEAR_DEPTH) {
+            g.depth_copy.writes = 0;
             /* A clear invalidates the older published depth image; the next
              * texture consumer resolves the newly written pass exactly once.
              * It writes the depth as a draw does: a shadow map cleared and
