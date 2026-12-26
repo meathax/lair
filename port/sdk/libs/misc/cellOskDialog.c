@@ -9,8 +9,12 @@
  * A build with a native host (osk_native.h, opt-in) routes LoadAsync,
  * UnloadAsync, GetInputText and Abort to it instead: the user answers a real
  * dialog and the title sees the normal LOADED/FINISHED/UNLOADED lifecycle.
+ * Windows builds always do; the host there sets itself up at run time.
  */
 
+#if defined(_WIN32) && !defined(PS3RECOMP_DISABLE_NATIVE_OSK)
+#define PS3RECOMP_NATIVE_OSK 1   /* as in osk_native.c */
+#endif
 #include "cellOskDialog.h"
 #include "osk_native.h"
 #include <stdio.h>

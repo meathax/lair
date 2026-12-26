@@ -585,10 +585,67 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
     return count;
 }
 
-/* System metadata belongs to the service, not the guest file list. */
+/* A file being written: it takes the real name once it is complete on disk. */
+#define SAVEDATA_NEW ".new"
+
+/* System metadata belongs to the service, not the guest file list. Neither does
+ * the half-written file a crash can leave behind. */
 static int savedata_system_file(const char* name)
 {
-    return !strcmp(name, "PARAM.SFO") || !strcmp(name, "PARAM.PFD");
+    const size_t n = strlen(name), s = sizeof SAVEDATA_NEW - 1;
+    return !strcmp(name, "PARAM.SFO") || !strcmp(name, "PARAM.PFD") ||
+           (n > s && !strcmp(name + n - s, SAVEDATA_NEW));
+}
+
+/* Virus scanners, indexers and cloud folders open a fresh file for a moment;
+ * a save waits that long for it before it is given up. */
+#define SAVEDATA_BUSY_TRIES 20
+
+/* fopen, waiting while another program holds the file. */
+static FILE* savedata_open(const char* path, const char* mode)
+{
+    FILE* fp = fopen(path, mode);
+#ifdef _WIN32
+    for (int i = 0; !fp && i < SAVEDATA_BUSY_TRIES &&
+         (_doserrno == ERROR_SHARING_VIOLATION || _doserrno == ERROR_LOCK_VIOLATION); i++) {
+        Sleep(50);
+        fp = fopen(path, mode);
+    }
+#endif
+    return fp;
+}
+
+/* Write a whole file beside `path`, then swap it in: at every moment `path` is
+ * either the old file or the new one, never a part of it. */
+static int savedata_replace(const char* path, const void* buf, size_t size)
+{
+    char tmp[1024 + sizeof SAVEDATA_NEW];
+    snprintf(tmp, sizeof tmp, "%s" SAVEDATA_NEW, path);
+    FILE* fp = savedata_open(tmp, "wb");
+    if (!fp) return 0;
+    int ok = fwrite(buf, 1, size, fp) == size && fflush(fp) == 0;
+    /* Without this a power cut could keep the swap and lose the contents. */
+#ifdef _WIN32
+    if (ok && _commit(_fileno(fp)) != 0) ok = 0;
+#else
+    if (ok && fsync(fileno(fp)) != 0) ok = 0;
+#endif
+    if (fclose(fp) != 0) ok = 0;
+#ifdef _WIN32
+    if (ok) {
+        int i = 0;
+        while (!(ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) &&
+               i++ < SAVEDATA_BUSY_TRIES) {
+            const DWORD e = GetLastError();
+            if (e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION && e != ERROR_ACCESS_DENIED) break;
+            Sleep(50);
+        }
+    }
+#else
+    if (ok) ok = rename(tmp, path) == 0;
+#endif
+    if (!ok) remove(tmp);
+    return ok;
 }
 
 static u32 savedata_content_type(const char* name)
@@ -778,7 +835,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 
     switch (set->fileOperation) {
     case CELL_SAVEDATA_FILEOP_READ: {
-        FILE* fp = fopen(file_path, "rb");
+        FILE* fp = savedata_open(file_path, "rb");
         if (!fp) {
             printf("[cellSaveData] file read: cannot open '%s'\n", file_path);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
@@ -802,14 +859,21 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
     case CELL_SAVEDATA_FILEOP_WRITE:
     case CELL_SAVEDATA_FILEOP_WRITE_NOTRUNC: {
         ensure_dirs(save_path);
-        const char* mode;
+        size_t write_size = (size_t)set->fileSize;
+        if (write_size > set->fileBufSize) write_size = set->fileBufSize;
         if (set->fileOperation == CELL_SAVEDATA_FILEOP_WRITE && set->fileOffset == 0) {
-            mode = "wb";
-        } else {
-            mode = "r+b";
+            if (!savedata_replace(file_path, set->fileBuf, write_size)) {
+                printf("[cellSaveData] file write: cannot replace '%s'\n", file_path);
+                return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+            }
+            if (set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
+                pfd_add(save_path, name);
+            return (s32)write_size;
         }
-        FILE* fp = fopen(file_path, mode);
-        if (!fp) {
+        /* Part of a file: in place. Only a missing file is created; one that
+         * cannot be opened now must not be emptied. */
+        FILE* fp = savedata_open(file_path, "r+b");
+        if (!fp && errno == ENOENT) {
             fp = fopen(file_path, "wb");
         }
         if (!fp) {
@@ -823,8 +887,6 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
             fseeko(fp, (off_t)set->fileOffset, SEEK_SET);
 #endif
         }
-        size_t write_size = (size_t)set->fileSize;
-        if (write_size > set->fileBufSize) write_size = set->fileBufSize;
         size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
         int failed = wrote != write_size;
         if (fclose(fp) != 0) failed = 1;
@@ -843,10 +905,10 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 }
 
 /* Write PARAM.SFO as a real binary PSF (layout in ps3_psf.h). The old simplified text file was not a
- * PSF, so RPCS3 and a PS3 rejected the save. */
-static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
+ * PSF, so RPCS3 and a PS3 rejected the save. Returns 0 when the file could not be written. */
+static int write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
 {
-    if (!param) return;
+    if (!param) return 1;
 
     char sfo_path[1024];
     snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
@@ -871,12 +933,9 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
 
     uint8_t buf[4096];
     size_t n = ps3_psf_build(buf, sizeof buf, dir, title, sub, detail, param->attribute, lp);
-    if (!n) return;
-
-    FILE* fp = fopen(sfo_path, "wb");
-    if (!fp) return;
-    fwrite(buf, 1, n, fp);
-    fclose(fp);
+    if (n && savedata_replace(sfo_path, buf, n)) return 1;
+    printf("[cellSaveData] cannot write '%s'\n", sfo_path);
+    return 0;
 }
 
 /* Read PARAM.SFO: a binary PSF, or the old simplified text file that earlier builds wrote (existing saves keep
@@ -937,6 +996,18 @@ static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* p
  * waits for this to reach 0 so it never cuts a save file short. */
 static volatile int s_savedata_busy;
 int ps3_savedata_busy(void) { return __atomic_load_n(&s_savedata_busy, __ATOMIC_ACQUIRE); }
+
+/* The system shows its own message when a save file cannot be read or written and
+ * the title passed errDialog; a host that can draw one sets this. It runs on the
+ * title's save thread and must return at once. */
+void (*g_savedata_error_hook)(int is_save);
+
+static s32 savedata_report(s32 result, int is_save, u32 errDialog)
+{
+    if (result == CELL_SAVEDATA_ERROR_ACCESS_ERROR && errDialog && g_savedata_error_hook)
+        g_savedata_error_hook(is_save);
+    return result;
+}
 
 static s32 savedata_execute_run(const char* dirName, int is_save,
                                 CellSaveDataSetBuf* setBuf,
@@ -1066,7 +1137,12 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
         CellSaveDataSystemFileParam params;
         memcpy(&params, statSet.setParam, sizeof(params));
         params.attribute = ps3_bswap32(params.attribute);
-        write_param_sfo(save_path, &params);
+        /* It holds titles and dates for the save list, so an older one still does.
+         * With none at all the save would not be found again. */
+        if (!write_param_sfo(save_path, &params) && is_new) {
+            free(fileList);
+            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+        }
     }
 
     /* Each NEXT callback requests one operation. LAST ends the sequence;
@@ -1457,7 +1533,7 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
      * fails with 0x8002B401; the title then asks whether to create a save.
      * savedata_execute() reports that callback result as ERROR_NODATA, which
      * only the compat switch below looks at. */
-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
+    s32 r = savedata_report(savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata), 0, errDialog);
     if (r == CELL_SAVEDATA_ERROR_NODATA) {
         const char* nodata_ok = getenv("PS3_SAVEDATA_AUTOLOAD_NODATA_OK");
         return nodata_ok && !strcmp(nodata_ok, "1") ? CELL_OK : CELL_SAVEDATA_ERROR_CBRESULT;
@@ -1562,7 +1638,7 @@ s32 cellSaveDataAutoSave(u32 version, const char* dirName,
      * that never came -- GH3 sat on "Saving..." forever after its first
      * autosave. savedata_execute marshals both callbacks through guest memory
      * (dispatch_func_stat_full / dispatch_func_file). */
-    return savedata_execute(dirName, 1, setBuf, funcStat, funcFile, userdata);
+    return savedata_report(savedata_execute(dirName, 1, setBuf, funcStat, funcFile, userdata), 1, errDialog);
 }
 
 s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
@@ -1587,7 +1663,7 @@ s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
     (void)is_new;
     /* flOw calls this legacy non-_2 entry. Retain its first-boot compatibility
      * return independently of AutoLoad2 and its opt-in environment variable. */
-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
+    s32 r = savedata_report(savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata), 0, errDialog);
     return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
 }
 

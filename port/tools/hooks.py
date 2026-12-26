@@ -22,6 +22,9 @@ def main():
     before = set(state.read_text().split()) if state.exists() else set()
     if want == before:
         return 0
+    if (Path(a.ppu) / "locals.txt").exists():                 # lift_ppu.py works out which registers a hook may read
+        print("the replaced functions changed: " + " ".join(sorted(want ^ before)) + " -- the game code must be translated again (port/tools/lift_ppu.py)", file=sys.stderr)
+        return 1
     body = re.compile(rb"^void func_([0-9A-F]{8})(_lifted)?\(ppu_context\* ctx\) \{", re.M)
     touch = want ^ before
     for f in sorted(Path(a.ppu).glob("ppu_recomp_[0-9]*.cpp")):

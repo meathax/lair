@@ -425,6 +425,35 @@ static s32 sysutil_language(void)
  * trophy names a port shows are the ones the game would get. */
 s32 ps3_sysutil_language(void) { return sysutil_language(); }
 
+#ifdef _WIN32
+/* A number of the user's regional settings, -1 when there is none. */
+static int sysutil_locale_number(LCTYPE what)
+{
+    DWORD v;
+    return GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, what | LOCALE_RETURN_NUMBER,
+                           (LPWSTR)&v, sizeof v / sizeof(WCHAR)) ? (int)v : -1;
+}
+#endif
+
+/* 0 = YYYYMMDD, 1 = DDMMYYYY, 2 = MMDDYYYY: the PC's own order. */
+static s32 sysutil_date_format(void)
+{
+#ifdef _WIN32
+    const int order = sysutil_locale_number(LOCALE_IDATE);   /* 0 month, 1 day, 2 year first */
+    if (order >= 0 && order <= 2) return 2 - order;
+#endif
+    return 0;
+}
+
+/* 0 = 12-hour, 1 = 24-hour. */
+static s32 sysutil_time_format(void)
+{
+#ifdef _WIN32
+    if (sysutil_locale_number(LOCALE_ITIME) == 1) return 1;
+#endif
+    return 0;
+}
+
 s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
 {
     if (!value_ea)
@@ -438,8 +467,8 @@ s32 cellSysutilGetSystemParamInt(s32 id, u32 value_ea)
     case CELL_SYSUTIL_SYSTEMPARAM_ID_ENTER_BUTTON_ASSIGN:
         v = CELL_SYSUTIL_ENTER_BUTTON_ASSIGN_CROSS;
         break;
-    case CELL_SYSUTIL_SYSTEMPARAM_ID_DATE_FORMAT:    v = 0; break; /* YYYYMMDD */
-    case CELL_SYSUTIL_SYSTEMPARAM_ID_TIME_FORMAT:    v = 0; break; /* 24-hour */
+    case CELL_SYSUTIL_SYSTEMPARAM_ID_DATE_FORMAT:    v = sysutil_date_format(); break;
+    case CELL_SYSUTIL_SYSTEMPARAM_ID_TIME_FORMAT:    v = sysutil_time_format(); break;
     case CELL_SYSUTIL_SYSTEMPARAM_ID_TIMEZONE:       v = 0; break; /* UTC */
     case CELL_SYSUTIL_SYSTEMPARAM_ID_SUMMERTIME:     v = 0; break; /* No DST */
     case CELL_SYSUTIL_SYSTEMPARAM_ID_GAME_PARENTAL_LEVEL:           v = 0; break;

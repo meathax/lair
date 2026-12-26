@@ -56,7 +56,7 @@ struct Launcher {
         work = std::thread([this, source, helper] {
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);                /* the PC must not go to sleep over it */
             std::string s; bool ask = false;
-            if (!source.empty() && !import_open(source, &disc, &s)) return set(P_ERROR, s);
+            if (!source.empty() && (!import_open(source, &disc, &s) || !import_whole(disc, &s))) return set(P_ERROR, s);
             if (!import_program(data, disc, helper, &ask, &s)) return set(ask ? P_PROGRAM : P_ERROR, s);
             if (progress.cancel) return set(P_CHOOSE);
             set(P_COPY);

@@ -7,6 +7,11 @@
  * order and announced with PICOUT, and GetPicture converts them to the
  * requested format. Otherwise this is the callback-only decoder it always
  * was: AUDONE and PICOUT per AU, and a black picture.
+ *
+ * Each open decoder has a thread of its own, as on the console: DecodeAu queues
+ * a copy of the unit, and AUDONE and PICOUT come from that thread. A 1080p
+ * picture costs 10 to 40 ms, which a title's frame cannot spare.
+ * VDEC_THREAD=0 decodes on the caller's thread instead.
  */
 
 #include "cellVdec.h"
@@ -19,6 +24,7 @@
 #include "../../runtime/memory/vm.h"     /* VM_HLE_INJECT_BASE */
 #include "../../runtime/ps3_log.h"       /* ps3_log_verbose */
 #include "ps3emu/log_first.h"            /* PS3_LOG_FIRST */
+#include "ps3emu/vm_watch.h"             /* vm_watch_touch */
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +32,10 @@
 static SRWLOCK s_vdec_lock = SRWLOCK_INIT;
 #define VDEC_LOCK()   AcquireSRWLockExclusive(&s_vdec_lock)
 #define VDEC_UNLOCK() ReleaseSRWLockExclusive(&s_vdec_lock)
+static CONDITION_VARIABLE s_vdec_cond = CONDITION_VARIABLE_INIT;
+#define VDEC_WAIT()   SleepConditionVariableSRW(&s_vdec_cond, &s_vdec_lock, INFINITE, 0)
+#define VDEC_WAKE()   WakeAllConditionVariable(&s_vdec_cond)
+typedef HANDLE vdec_thread_t;
 static u64 vdec_now_ms(void) { return (u64)GetTickCount64(); }
 #else
 #include <pthread.h>
@@ -34,6 +44,10 @@ static u64 vdec_now_ms(void) { return (u64)GetTickCount64(); }
 static pthread_mutex_t s_vdec_lock = PTHREAD_MUTEX_INITIALIZER;
 #define VDEC_LOCK()   pthread_mutex_lock(&s_vdec_lock)
 #define VDEC_UNLOCK() pthread_mutex_unlock(&s_vdec_lock)
+static pthread_cond_t s_vdec_cond = PTHREAD_COND_INITIALIZER;
+#define VDEC_WAIT()   pthread_cond_wait(&s_vdec_cond, &s_vdec_lock)
+#define VDEC_WAKE()   pthread_cond_broadcast(&s_vdec_cond)
+typedef pthread_t vdec_thread_t;
 static u64 vdec_now_ms(void)
 {
     struct timespec ts;
@@ -49,6 +63,16 @@ static u64 vdec_now_ms(void)
 #define VDEC_QUEUE   32   /* decoded pictures waiting for GetPicture */
 #define VDEC_BUSY_AT 16   /* refuse new AUs past this many (EndSeq can add more) */
 #define VDEC_AU_RING 64   /* AUs remembered for pictures that come out late */
+#define VDEC_UNITS   8    /* AUs waiting for the decoder's thread. A title may have
+                           * cmdDepth + 2 of them out, and one that is refused in
+                           * the middle of a catch-up can be lost for good. */
+
+/* An AU waiting for the decoder's thread, which frees the copy. */
+typedef struct {
+    u8* data;
+    u32 size;
+    u32 token;
+} VdecUnit;
 
 /* A decoded picture waiting for the title (decoder path only). */
 typedef struct {
@@ -81,6 +105,12 @@ typedef struct {
     u32 picsDecoded;    /* pictures the decoder has given back, this sequence */
     u64 lastAuMs;       /* when the last AU arrived (idle drain) */
     int idleDrained;    /* the idle drain already ran since that AU */
+    /* The decoder's thread. While `busy` it owns ff, without the lock; anyone
+     * else uses ff only under the lock and after vdec_settle. */
+    int threaded, busy, quit;
+    vdec_thread_t thread;
+    VdecUnit units[VDEC_UNITS];
+    u32 uHead, uCount;
 } VdecSlot;
 
 static VdecSlot s_vdec[MAX_VDEC];
@@ -97,9 +127,8 @@ static VdecSlot s_vdec[MAX_VDEC];
 /* Deliver a vdec message to the guest callback (handle, msgType, msgData,
  * cbArg). It is a guest OPD, so it goes through g_ps3_guest_caller; this used
  * to call it as a host function pointer, which crashes the first time a
- * title's callback is reached.
- * ponytail: synchronous on the caller's thread, like adec_notify; give it a
- * decoder thread if a title's callback ever blocks on the DecodeAu caller. */
+ * title's callback is reached. It runs on the calling host thread and never
+ * under the decoder lock: the callback may call back into cellVdec. */
 static void vdec_notify(u32 slot, u32 msg_type, s32 msg_data)
 {
     if (slot >= MAX_VDEC || !s_vdec[slot].in_use) return;
@@ -120,7 +149,7 @@ static void vdec_queue_clear(VdecSlot* v)
     v->qHead = v->qCount = 0;
 }
 
-/* vdec_ff_emit_fn: queue a decoded picture under the item of the AU it was
+/* vdec_ff_emit_fn, under the lock: queue a decoded picture under the item of the AU it was
  * decoded from. Pictures leave the decoder in display order, so with B-frames
  * that is not the AU just submitted; the token is that AU's auCount. */
 static void vdec_on_picture(void* ctx, const VdecFfPicture* pic)
@@ -174,6 +203,81 @@ static void vdec_notify_new_pics(u32 slot)
         vdec_notify(slot, CELL_VDEC_MSG_TYPE_PICOUT, CELL_OK);
 }
 
+/* The same from the decoder's thread, which decodes without the lock so that the
+ * title can queue units and take pictures meanwhile. */
+static void vdec_on_picture_lock(void* ctx, const VdecFfPicture* pic)
+{
+    VDEC_LOCK();
+    vdec_on_picture(ctx, pic);
+    VDEC_UNLOCK();
+}
+
+static void* vdec_thread(void* arg)
+{
+    const u32 slot = (u32)(uintptr_t)arg;
+    VdecSlot* v = &s_vdec[slot];
+    VDEC_LOCK();
+    for (;;) {
+        while (!v->uCount && !v->quit)
+            VDEC_WAIT();
+        if (v->quit) break;
+        VdecUnit u = v->units[v->uHead];
+        v->uHead = (v->uHead + 1) % VDEC_UNITS;
+        v->uCount--;
+        v->busy = 1;
+        VDEC_UNLOCK();
+        if (u.size)   /* an empty packet would mean end of stream to FFmpeg */
+            vdec_ff_decode(v->ff, u.data, u.size, u.token, vdec_on_picture_lock, v);
+        free(u.data);
+        vdec_notify(slot, CELL_VDEC_MSG_TYPE_AUDONE, CELL_OK);
+        vdec_notify_new_pics(slot);
+        VDEC_LOCK();
+        v->lastAuMs = vdec_now_ms();
+        v->busy = 0;
+        VDEC_WAKE();
+    }
+    VDEC_UNLOCK();
+    return NULL;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI vdec_thread_w32(LPVOID arg) { vdec_thread(arg); return 0; }
+#endif
+
+static void vdec_thread_start(u32 slot)
+{
+    VdecSlot* v = &s_vdec[slot];
+    const char* e = getenv("VDEC_THREAD");
+    if (e && e[0] == '0' && !e[1]) return;
+#ifdef _WIN32
+    /* The title's callback is recompiled code, with larger frames than its own. */
+    v->thread = CreateThread(NULL, 4u << 20, vdec_thread_w32, (LPVOID)(uintptr_t)slot,
+                             STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    v->threaded = v->thread != NULL;
+    if (v->threaded) SetThreadPriority(v->thread, THREAD_PRIORITY_ABOVE_NORMAL);
+#else
+    v->threaded = pthread_create(&v->thread, NULL, vdec_thread, (void*)(uintptr_t)slot) == 0;
+#endif
+}
+
+/* Under the lock: wait until the decoder's thread has nothing to do and the
+ * title has had every message for it. Its callback must not call what uses this
+ * (StartSeq, EndSeq). */
+static void vdec_settle(VdecSlot* v)
+{
+    while (v->uCount || v->busy)
+        VDEC_WAIT();
+}
+
+/* Under the lock: forget the units the decoder's thread has not begun. */
+static void vdec_drop_units(VdecSlot* v)
+{
+    for (; v->uCount; v->uCount--) {
+        free(v->units[v->uHead].data);
+        v->uHead = (v->uHead + 1) % VDEC_UNITS;
+    }
+}
+
 /* Idle drain. libavcodec holds back the pictures a B-frame stream may still
  * reorder (has_b_frames of them) until it sees the next AU or the end of the
  * stream. A title that waits for every picture before it calls EndSeq never
@@ -206,7 +310,7 @@ static void* vdec_idle_thread(void* arg)
             VDEC_LOCK();
             VdecSlot* v = &s_vdec[h];
             int drained = 0;
-            if (v->in_use && v->ff && v->seqStarted && !v->idleDrained &&
+            if (v->in_use && v->ff && v->seqStarted && !v->idleDrained && !v->uCount && !v->busy &&
                 v->qCount == 0 && v->picsDecoded < v->auCount && v->lastAuMs &&
                 vdec_now_ms() - v->lastAuMs >= idle_ms) {
                 v->idleDrained = 1;
@@ -298,6 +402,7 @@ s32 cellVdecOpen(const CellVdecType* type, const CellVdecResource* res,
             printf("[cellVdec] Open -> handle=%u\n", (u32)VDEC_HANDLE_OF(i));
             if (s_vdec[i].ff) {
                 printf("[cellVdec] decoding with libavcodec\n");
+                vdec_thread_start((u32)i);
                 vdec_idle_thread_start();
             }
             return CELL_OK;
@@ -330,6 +435,22 @@ s32 cellVdecClose(CellVdecHandle handle)
     if (handle >= MAX_VDEC || !s_vdec[handle].in_use)
         return (s32)CELL_VDEC_ERROR_ARG;
 
+    VdecSlot* v = &s_vdec[handle];
+    if (v->threaded) {
+        VDEC_LOCK();
+        vdec_drop_units(v);
+        v->quit = 1;
+        VDEC_WAKE();
+        VDEC_UNLOCK();
+#ifdef _WIN32
+        WaitForSingleObject(v->thread, INFINITE);
+        CloseHandle(v->thread);
+#else
+        pthread_join(v->thread, NULL);
+#endif
+        v->threaded = 0;
+    }
+
     VDEC_LOCK();
     if (s_vdec[handle].ff) {
         vdec_queue_clear(&s_vdec[handle]);
@@ -350,6 +471,8 @@ s32 cellVdecStartSeq(CellVdecHandle handle)
         return (s32)CELL_VDEC_ERROR_ARG;
 
     VDEC_LOCK();
+    vdec_drop_units(&s_vdec[handle]);
+    vdec_settle(&s_vdec[handle]);
     s_vdec[handle].seqStarted = 1;
     if (s_vdec[handle].ff) {
         /* A new sequence: nothing from the last one is shown. */
@@ -373,9 +496,10 @@ s32 cellVdecEndSeq(CellVdecHandle handle)
     if (handle >= MAX_VDEC || !s_vdec[handle].in_use)
         return (s32)CELL_VDEC_ERROR_ARG;
 
-    /* Pictures the decoder still holds for reordering come out now, each
-     * with its PICOUT, before SEQDONE. */
+    /* The units still queued, then the pictures the decoder holds for
+     * reordering, come out now, each with its PICOUT, before SEQDONE. */
     VDEC_LOCK();
+    vdec_settle(&s_vdec[handle]);
     s_vdec[handle].seqStarted = 0;
     const int ff = s_vdec[handle].ff != NULL;
     if (ff)
@@ -422,6 +546,27 @@ s32 cellVdecDecodeAu(CellVdecHandle handle, s32 mode, const CellVdecAuInfo* auIn
           printf("[cellVdec] DecodeAu(handle=%u, addr=0x%X, size=%u, pts=%llu)\n",
                  (u32)VDEC_HANDLE_OF(handle), au.startAddr, au.size,
                  (unsigned long long)au.pts); }
+
+    if (v->threaded) {
+        VDEC_LOCK();
+        /* A copy, so the title may do with its buffer what it likes. */
+        VdecUnit u = { NULL, au.size, 0 };
+        if (v->uCount < VDEC_UNITS && v->qCount < VDEC_BUSY_AT)
+            u.data = (u8*)malloc(au.size ? au.size : 1);
+        if (!u.data) {
+            VDEC_UNLOCK();
+            return (s32)CELL_VDEC_ERROR_BUSY;
+        }
+        memcpy(u.data, vm_ptr8(au.startAddr), au.size);
+        u.token = ++v->auCount;
+        v->aus[v->auCount % VDEC_AU_RING] = au;
+        v->units[(v->uHead + v->uCount++) % VDEC_UNITS] = u;
+        v->lastAuMs = vdec_now_ms();
+        v->idleDrained = 0;
+        VDEC_WAKE();
+        VDEC_UNLOCK();
+        return CELL_OK;
+    }
 
     if (v->ff) {
         VDEC_LOCK();
@@ -599,9 +744,13 @@ static s32 vdec_take_picture(VdecSlot* v, u32 dst, u32 type, u32 matrix, u8 alph
       if (s_pl && (s_n <= 16 || s_n % 1000 == 0 || v->auCount < s_n + 4))
           printf("[cellVdec] GetPicture #%u (AUs %u) %ux%u type=%u matrix=%u alpha=%u -> 0x%08X\n",
                  s_n, v->auCount, q->item.width, q->item.height, type, matrix, alpha, dst); }
-    if (dst)                                           /* NULL: a skip */
-        vdec_store_picture(dst, q->yuv, q->item.width, q->item.height,
-                           type, matrix, alpha);
+    if (dst) {                                         /* NULL: a skip */
+        const u32 w = q->item.width, h = q->item.height;
+        /* Open the renderer's watched pages at once, not one fault each. */
+        vm_watch_touch(dst, type >= 3 ? w * h + 2 * ((w + 1) / 2) * ((h + 1) / 2)
+                                      : w * h * (type == 2 ? 2 : 4));
+        vdec_store_picture(dst, q->yuv, w, h, type, matrix, alpha);
+    }
     free(q->yuv);
     q->yuv = NULL;
     return CELL_OK;

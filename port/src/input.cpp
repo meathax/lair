@@ -51,12 +51,26 @@ static bool away(const HostPad& h) { return lair_ui_open || h.menu_input; }
 /* func_004627C0(port): has this pad a motion sensor? */
 void func_004627C0(ppu_context* ctx) { ctx->gpr[3] = 0; }
 
+/* func_0045C9C4(pad): once a frame the game takes over (to +70) what its timer thread read last (+0); +E0 is the port. The left
+ * stick is read again here: the timer's value is up to 10 ms old, by a different amount each frame. */
+static volatile LONG s_taken;
+void func_0045C9C4_lifted(ppu_context* ctx);
+void func_0045C9C4(ppu_context* ctx)
+{
+    const uint32_t pad = (uint32_t)ctx->gpr[3];
+    func_0045C9C4_lifted(ctx);
+    if (g_r32(pad + 0xE0)) return;
+    InterlockedIncrement(&s_taken);
+    HostPad h; lair_host_pad_peek(&h); if (s_press || away(h)) return;
+    g_wf(pad + 0x78, h.lx); g_wf(pad + 0x7C, h.ly);
+}
+
 /* func_004627E4(port, out): read a pad. Runs on the game's timer thread, about 100 times a second.
  * out: +0 buttons, +8 LX LY RX RY, +18 twelve pressures. The game's own version reads the runtime's (idle) pad, which
  * keeps the connection flags and the resting sensor values as the game expects them. */
 void func_004627E4(ppu_context* ctx)
 {
-    static uint8_t clean[4][0x70]; static uint8_t have[4];
+    static uint8_t clean[4][0x70]; static uint8_t have[4]; static uint32_t tapped; static LONG taken; static ULONGLONG tapped_at;
     const uint32_t port = (uint32_t)ctx->gpr[3], out = (uint32_t)ctx->gpr[4];
     if (port < 4 && have[port]) memcpy(vm_base + out, clean[port], 0x48);        /* it leaves old values when nothing is new */
     func_004627E4_lifted(ctx);
@@ -69,19 +83,21 @@ void func_004627E4(ppu_context* ctx)
     float dt = (float)((double)(q.QuadPart - last.QuadPart) / (double)f.QuadPart); last = q; if (dt < .002f) dt = .002f;
     static uint8_t seen[H_BITS];
     if (s_press) {
-        memcpy(seen, h.presses, sizeof seen);
+        memcpy(seen, h.presses, sizeof seen); tapped = 0;
         if ((LONG64)GetTickCount64() < s_press_until) g_w32(out, g_r32(out) | (uint32_t)s_press);
         else InterlockedExchange(&s_press, 0);
         return;
     }
-    if (away(h)) { memcpy(seen, h.presses, sizeof seen); return; }
+    if (away(h)) { memcpy(seen, h.presses, sizeof seen); tapped = 0; return; }
 
     static const struct { uint32_t h, g; int press; } map[] = {
         { H_LEFT, 1, 0 }, { H_RIGHT, 2, 1 }, { H_DOWN, 4, 3 }, { H_UP, 8, 2 }, { H_L3, 0x10, -1 }, { H_R3, 0x20, -1 },
         { H_LB, 0x40, 8 }, { H_LT, 0x80, -1 }, { H_RB, 0x100, 9 }, { H_RT, 0x200, -1 }, { H_Y, 0x400, 4 }, { H_B, 0x800, 5 },
         { H_A, 0x1000, 6 }, { H_X, 0x2000, 7 }, { H_VIEW, 0x4000, -1 }, { H_MENU, 0x8000, -1 } };
-    uint32_t held = h.held;
-    for (int i = 0; i < H_BITS; i++) if (h.presses[i] != seen[i]) { held |= 1u << i; seen[i] = h.presses[i]; }
+    /* A tap stays until a frame has taken it over; not for long, or one made while a level loads would come out at its start. */
+    if (taken != s_taken || GetTickCount64() - tapped_at > 300) { taken = s_taken; tapped = 0; }
+    for (int i = 0; i < H_BITS; i++) if (h.presses[i] != seen[i]) { tapped |= 1u << i; tapped_at = GetTickCount64(); seen[i] = h.presses[i]; }
+    uint32_t held = h.held | tapped;
     if ((held & (H_L3 | H_R3)) == (H_L3 | H_R3)) held &= ~(H_L3 | H_R3);          /* both sticks: PC settings, not the game's */
     uint32_t b = g_r32(out);
     for (const auto& e : map) if (held & e.h) { b |= e.g; if (e.press >= 0) g_wf(out + 0x18 + 4 * e.press, 1.0f); }
@@ -152,7 +168,9 @@ static const Rule k_rules[] = {
     { "UpDownGesture",         V_UPDOWN },
 };
 
-struct Context { uint32_t obj; uint8_t seen[H_BITS]; uint32_t move; uint64_t used, flap, thrown, late[3]; float side; };
+struct Context { uint32_t obj; uint8_t seen[H_BITS]; uint32_t move, stale; uint64_t used, clock, flap, thrown; float side;       /* stale: still held from the pause menu; clock: runs while the list is asked, a frame counts for no more than 100 ms */
+                 uint32_t pend; bool waiting; uint64_t pend_at, pend_free, cut;       /* the move asked for: during another one, when, since when it could begin, since when the brake is let go for it */
+                 uint64_t both, l3, aside_at; bool l3_hard; uint32_t aside; };
 
 static Context* context(uint32_t obj, const HostPad& h)
 {
@@ -230,18 +248,23 @@ void func_0032F570(ppu_context* ctx)
     if (!hits) return;
 
     HostPad h; lair_host_pad_peek(&h);
-    Context* c = context(obj, h); c->used = GetTickCount64();
+    Context* c = context(obj, h); const uint64_t before = c->used; c->used = GetTickCount64();
+    c->clock += c->used - before < 100 ? c->used - before : 100; const uint64_t clock = c->clock;
+    /* The game asks nothing while its pause menu is up: what was pressed there is not for the dragon, nor what is still held from it. */
+    const bool resumed = before && c->used - before > 500;
+    if (resumed) { memcpy(c->seen, h.presses, sizeof c->seen); c->stale = h.held & (H_A | H_B | H_X | H_Y | H_RB | H_L3 | H_LEFT | H_RIGHT | H_UP | H_DOWN); }
     uint32_t held = h.held, went = 0;
     for (int i = 0; i < H_BITS; i++) if (c->seen[i] != h.presses[i]) { c->seen[i] = h.presses[i]; held |= 1u << i; went |= 1u << i; }
+    c->stale &= h.held & ~went; held &= ~c->stale;
     const bool muted = away(h);
-    if (muted) {
-        held = went = 0; h.lx = h.ly = h.lt = h.rt = 0;
-        c->side = 0; c->move = 0; memset(c->late, 0, sizeof c->late);
-    }
+    if (muted) held = went = 0, h.lx = h.ly = h.lt = h.rt = 0;
+    if (muted || resumed) { c->side = 0; c->move = c->aside = 0; c->pend = 0; c->cut = c->both = c->l3 = 0; }
 
     /* R1: dash; with the stick held to a side, dodge that way (in flight only). */
     bool ground = false; for (int i = 0; i < hits; i++) if (!strcmp(hit[i].rule->name, "lungeSensor")) ground = true;
-    if (went & H_RB) c->move = !ground && fabsf(h.lx) > .6f && fabsf(h.ly) < fabsf(h.lx) ? (h.lx < 0 ? V_DODGE_L : V_DODGE_R) : V_DASH;
+    const uint32_t flight = !muted && !ground && lair_set[S_CONTROLS] ? lair_flight_controller() : 0, state = flight ? g_r32(flight + 0x574) : 0;
+    if (fabsf(h.lx) > .6f && fabsf(h.ly) <= fabsf(h.lx)) { c->aside = h.lx < 0 ? V_DODGE_L : V_DODGE_R; c->aside_at = c->used; }
+    if (went & H_RB) c->move = !ground && c->aside && c->used - c->aside_at <= (flight ? 120u : 0u) ? c->aside : V_DASH;          /* a stick already on its way back still counts */
     if (held & H_RB) held |= c->move;
     if (went & H_B) held |= V_SHAKE;
     if (fabsf(h.lx) > .6f || fabsf(h.ly) > .6f) {
@@ -254,11 +277,35 @@ void func_0032F570(ppu_context* ctx)
     if (fabsf(h.ly) > .6f || (held & (H_UP | H_DOWN))) held |= V_UPDOWN;
     if (held & H_LEFT) held |= V_DODGE_L;
     if (held & H_RIGHT) held |= V_DODGE_R;
-    if ((held & (H_L3 | H_R3)) == H_L3) held |= V_TURN;
-    if ((held & (H_LT | H_RT)) == (H_LT | H_RT)) { held |= V_LAND; held &= ~(uint32_t)H_RT; }      /* both triggers: hover, land, take off */
-    const uint32_t flight = !muted && !ground && lair_set[S_CONTROLS] ? lair_flight_controller() : 0;
+    /* L3 waits a moment for R3, since both are the settings page. In flight with the Enhanced controls it is a tap: squeezed by
+     * accident in a hard turn it stays down and does nothing. A key has neither problem. */
+    bool turned = false; const bool key = h.kind == HK_KEYBOARD;
+    if (went & H_L3) { c->l3 = c->used; c->l3_hard = !key && h.lx * h.lx + h.ly * h.ly > .72f; }
+    if (held & H_R3) c->l3 = 0;
+    if (c->l3) {
+        const uint64_t age = key ? 50 : c->used - c->l3; const bool down = (h.held & H_L3) != 0;
+        if (!flight) { if (!down || age >= 50) held |= V_TURN; if (!down) c->l3 = 0; }
+        else if (c->l3_hard ? !down && age <= 250 : !down || age >= 50) { turned = true; held |= V_TURN; c->l3 = 0; } else if (age > 250) c->l3 = 0;
+    }
+    if ((held & (H_LT | H_RT)) == (H_LT | H_RT)) { held |= V_LAND; held &= ~(uint32_t)H_RT; c->both = clock; }      /* both triggers: hover, land, take off */
+    else if (c->both) {                                    /* the finger that leaves last neither flaps nor brakes the hover or the landing away */
+        if (flight && (state == 6 || state == 0xE) && clock - c->both < 350) { held &= ~(uint32_t)(H_RT | H_LT); h.lt = 0; } else c->both = 0;
+    }
+    /* Dash, dodge, half turn: a press during another move waits for its end, one that comes a moment too early is not lost, and
+     * the brake, during which the game starts none of them, is let go for it.
+     * The pursuit and the air fight (15, 16) have moves of their own. */
+    const bool busy = (state >= 0xA && state <= 0xD) || state == 0x12 || state == 0x13 || state == 0x14;
+    const uint32_t asked = !flight ? 0 : (went & H_RB) ? c->move : (went & H_LEFT) ? V_DODGE_L : (went & H_RIGHT) ? V_DODGE_R : turned ? V_TURN : 0;
+    if (asked) { c->pend = asked; c->waiting = busy; c->pend_at = c->pend_free = clock; c->cut = 0; }
+    else if (c->pend) {
+        if (c->waiting && !busy) { c->waiting = false; c->pend_free = clock; }
+        if (!flight || blocked || state == 0xE || state > 0x14 || (c->waiting ? clock - c->pend_at > (uint64_t)TUNE("buf_move", 450) : busy || clock - c->pend_free > (uint64_t)TUNE("late", 300))) c->pend = 0;
+    }
+    const bool ready = c->pend && !c->waiting && !blocked; if (!ready) c->cut = 0; else if (state == 3 && !c->cut && !(held & V_LAND)) c->cut = clock;
+    const bool let_go = c->cut && clock - c->cut <= 150;
     const bool original = !lair_set[S_CONTROLS];                          /* as on PS3: both triggers brake, Cross alone flaps, a press a beat */
     if (original) { if (h.rt > h.lt) h.lt = h.rt; held &= ~(uint32_t)H_RT; }
+    if (flight && (went & H_X)) lair_host_rumble_pulse(.25f, .4f, 200);                    /* fire */
 
     for (int i = 0; i < hits; i++) {
         const uint32_t n = hit[i].node; const Rule& r = *hit[i].rule; const uint32_t kind = g_r32(n);
@@ -266,22 +313,14 @@ void func_0032F570(ppu_context* ctx)
             const uint32_t child = g_r32(n + 0x30 + 4 * k); if (child >= count) break;
             const uint32_t m = nodes + child * 0x50; g_w32(m + 0x28, 0); if (g_r32(m) == 3) g_w32(m + 0x2C, 0);
         }
-        uint8_t on = r.kind == 1 ? h.lt > .1f : (held & r.mask) != 0, edge = 0;
+        uint8_t on = r.kind == 1 ? h.lt > .1f && !let_go : (held & r.mask) != 0, edge = 0;
         if (!muted && r.name[0] == 'L' && !strcmp(r.name, "LockTarget")) on = lair_lock_button(ctx, on, (went & r.mask) != 0);
         if (on && !hit[i].was) { if (blocked) on = 0; else edge = 1; }
         if (r.mask == (H_A | H_RT) && r.name[0] == 'F' && !original) {                 /* one press is one beat of the wings: held, they go on beating */
             if (edge) c->flap = c->used; else if (on && c->used - c->flap > (uint64_t)TUNE("flapevery", 480)) on = 0;
         }
-        /* Dash, dodge, half turn: a press that comes a moment too early (another move is still ending) is not lost. */
-        if (flight && (r.mask == V_DASH || r.mask == V_TURN || r.mask == V_DODGE_L || r.mask == V_DODGE_R)) {
-            const uint32_t state = g_r32(flight + 0x574); uint64_t& late = c->late[r.mask == V_DASH ? 0 : r.mask == V_TURN ? 1 : 2]; static uint32_t late_mask;
-            if (edge) { late = lair_ms(); late_mask = r.mask; }
-            else if (late && r.mask == late_mask) {
-                if (lair_ms() - late > (uint64_t)TUNE("late", 300) || state == 0xA || state == 0x12 || state == 0x13 || state == 0x14) late = 0;
-                else { on = 1; edge = 1; }
-            }
-        }
-        const float own_brake = r.kind == 1 && flight && !original ? lair_camera_brake() : 0; if (own_brake > .05f) on = 1;
+        if (ready && r.mask == c->pend) on = edge = state != 3;
+        const float own_brake = r.kind == 1 && flight && !original && !let_go ? lair_camera_brake() : 0; if (own_brake > .05f) on = 1;
         if (kind == 3) { g_wf(n + 0x28, on ? (r.kind == 1 ? (own_brake > h.lt ? own_brake : h.lt) : 1.0f) : 0.0f); vm_base[n + 0x2C] = on; vm_base[n + 0x2D] = edge; }
         else { vm_base[n + 0x28] = on; vm_base[n + 0x29] = edge; }
     }
@@ -289,15 +328,48 @@ void func_0032F570(ppu_context* ctx)
 
 /* func_00355C70(flight input, dt, read): the player's flight actions, once per frame. The input object is part of the
  * flight controller, 0x150 bytes in. */
+LairStick lair_stick;
 void func_00355C70(ppu_context* ctx)
 {
     const uint32_t in = (uint32_t)ctx->gpr[3], ctl = in - 0x150, pad = g_r32(g_r32(in + 4) + 0xC);
+    float dt = (float)ctx->fpr[1]; dt = dt < .001f ? .001f : dt > .1f ? .1f : dt;
     func_00355C70_lifted(ctx);
     if (pad) return;
+    { const float up = lair_set[S_INVERT_FLY] ? -g_rf(in + 0x2C8) : g_rf(in + 0x2C8); lair_stick = { fabsf(g_rf(in + 0x2D4)) > .02f, fabsf(up) > .02f, up < 0 ? -up : 0 }; }
     /* The game's own levelling out (beyond these angles of climb and dive, abruptly) is left to flight.cpp. */
     static uint32_t who; static float lo, hi; const float l = g_rf(ctl + 0x52C), u = g_rf(ctl + 0x530);
     if (who != ctl || l != -90 || u != 90) { who = ctl; lo = l; hi = u; }
     const bool own = lair_set[S_CONTROLS] != 0; g_wf(ctl + 0x52C, own ? -90 : lo); g_wf(ctl + 0x530, own ? 90 : hi);
+    /* How long the lock button has been down: let go within .4 s the game would keep the lock on. Here it ends with the button. */
+    if (own) g_wf(ctl + 0x590, 1);
     float turn = g_rf(in + 0x2D4), pitch = g_rf(in + 0x2C8); if (lair_set[S_INVERT_FLY]) pitch = -pitch;
-    lair_camera_steer(&turn, &pitch); g_wf(in + 0x2D4, turn); g_wf(in + 0x2C8, pitch);
+    static float ease, ease_v, climb, climb_v; const uint32_t state = g_r32(ctl + 0x574), grip = g_r32(ctl + 0xCCC);
+    const bool fly = own && (state == 0 || state == 3 || state == 6 || state == 7) && (grip == 0 || grip == 6);
+    if (!fly) { ease = turn; climb = pitch; ease_v = climb_v = 0; }
+    else {
+        auto smooth = [](float x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
+        /* A thumb never pushes exactly sideways: what a firm push has of the other axis by accident does not count. */
+        HostPad h; lair_host_pad_peek(&h); const float m = sqrtf(turn * turn + pitch * pitch);
+        if (h.kind != HK_KEYBOARD && m > .3f) {
+            const float w = m < .7f ? (m - .3f) / .4f : 1, a = fabsf(turn) / m, b = fabsf(pitch) / m;
+            turn *= 1 - w * (1 - smooth((a - .05f) / .09f)); pitch *= 1 - w * (1 - smooth((b - TUNE("cross", .08f)) / .14f));
+        }
+        const bool use_t = fabsf(turn) > .02f, use_p = fabsf(pitch) > .02f; float dive = pitch < 0 ? -pitch : 0;
+        /* The push eases in, and a turn eases out while the wings come level: the longer the more the dragon is banked. */
+        auto follow = [dt](float& v, float& speed, float goal, float time) {
+            const float w = 2 / time, d = v - goal, q = (speed + w * d) * dt, e = expf(-w * dt); speed = (speed - w * q) * e; v = goal + (d + q) * e; };
+        const float bank = fabsf(g_rf(ctl + 0x98)) / .873f; const bool more = fabsf(turn) >= fabsf(ease) || turn * ease < 0;
+        follow(ease, ease_v, turn, more ? TUNE("easein", .10f) : TUNE("easeout", .05f) + TUNE("easebank", .05f) * (bank < 1 ? bank : 1));
+        if (turn == 0 && fabsf(ease) < .004f) ease = ease_v = 0;                       /* exactly 0: the game then stops the turn at once */
+        if (fabsf(pitch) >= fabsf(climb) || pitch * climb < 0) follow(climb, climb_v, pitch, TUNE("easepitch", .06f)); else { climb = pitch; climb_v = 0; }
+        turn = ease; pitch = climb;
+        const bool helped = lair_camera_steer(&turn, &pitch);                      /* the mouse or the lock-on steers */
+        if (helped && lair_camera_steers()) dive = pitch < 0 ? -pitch : 0;
+        lair_stick = { use_t || helped, use_p || helped, dive };
+        /* The steepest climb and dive (60 degrees) are reached softly. */
+        const float most = g_rf(g_r32(ctl + 0x24) + 8) * .0174533f, at = g_rf(ctl + 0x4F0), room = (pitch > 0 ? most + at : most - at) / .22f;
+        pitch *= room < .04f ? .04f : room < 1 ? room : 1;
+    }
+    if (!fly) lair_camera_steer(&turn, &pitch);
+    g_wf(in + 0x2D4, turn); g_wf(in + 0x2C8, pitch);
 }

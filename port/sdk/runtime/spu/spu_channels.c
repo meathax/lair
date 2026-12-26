@@ -16,6 +16,9 @@
 #include "spu_dma.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
+#if defined(SPU_FLOAT_MXCSR) && defined(__x86_64__) && !defined(SPU_MXCSR_RZ)
+#error "SPU_FLOAT_MXCSR needs AVX2 and FMA (-march=x86-64-v3)"
+#endif
 #include "spu_lockstep.h"
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 int64_t ps3_guest_ticks(int64_t host_ticks);   /* sys_timer.c: the decrementer stands still while paused */
@@ -2223,6 +2226,16 @@ static void spu_dcache_shadow_stats(void)
                 __atomic_load_n(&s_dcache_misses, __ATOMIC_RELAXED),
                 __atomic_load_n(&s_dcache_shadow_bad, __ATOMIC_RELAXED));
 }
+static inline spu_dcache_ent* spu_dcache_slot(uint32_t id, uint32_t lsa)
+{
+    return &t_dcache[((lsa >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
+}
+static inline int spu_dcache_match(const spu_dcache_ent* e, const spu_context* c, uint32_t id, uint32_t lsa, uint32_t rgen)
+{
+    return e->fn && e->id == id && e->lsa == lsa && e->rgen == rgen &&
+           e->residency == c->dcache_residency && e->image == c->image_id &&
+           e->ovl == c->resident_ovl && e->task == c->resident_task;
+}
 spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
 {
     const int mode = spu_dcache_mode();
@@ -2236,10 +2249,8 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
     /* Read before the resolver walks the registry: an entry is never keyed by
      * a count newer than the registry it saw. */
     const uint32_t rgen = __atomic_load_n(&s_registry_count, __ATOMIC_ACQUIRE);
-    spu_dcache_ent* e = &t_dcache[((lsa >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
-    if (e->fn && e->id == id && e->lsa == lsa && e->rgen == rgen &&
-        e->residency == c->dcache_residency && e->image == c->image_id &&
-        e->ovl == c->resident_ovl && e->task == c->resident_task) {
+    spu_dcache_ent* e = spu_dcache_slot(id, lsa);
+    if (spu_dcache_match(e, c, id, lsa, rgen)) {
         if (e->reloc) c->reloc_delta = e->reloc_delta;
         if (mode == 2) {
             __atomic_fetch_add(&s_dcache_hits, 1, __ATOMIC_RELAXED);
@@ -3150,8 +3161,55 @@ static void spu_pc_log(spu_context* ctx)
     }
 }
 
+/* The common indirect branch: an ordinary target the dispatch cache knows, for
+ * which everything spu_indirect_branch_full does beyond the cache lookup is
+ * nothing. That function's prologue and tests cost more than the lookup, and
+ * SPU code comes here for every indirect call and return. Whatever may matter
+ * to it goes there:
+ *  - a debug switch, or a dispatch cache that is off or checked (s_ib_plain);
+ *  - an interrupt's saved registers, a registered stack reset;
+ *  - the image, task and job overlay (id >= 200) special cases;
+ *  - LS 0x9C0..0xA70, where the kernel services, the policy module's entry and
+ *    the taskset syscall are, and the address a job returns to;
+ *  - a target the cache does not hold, NULL ones included.
+ * A test added to spu_indirect_branch_full needs its condition here. */
+static int s_ib_plain = -1;   /* -1 unread, 0 always the full resolver, 1 as above */
+static int spu_ib_plain_read(void)
+{
+    return spu_dcache_mode() == 1 && !getenv("SPU_PC_LOG") && !getenv("SPU_IBCOV") && !getenv("SPU_POLLTRACE");
+}
+static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx);
 void spu_indirect_branch(spu_context* ctx)
 {
+    const uint32_t pc = ctx->pc & SPU_PC_MASK, id = ctx->dcache_id;
+    if (__builtin_expect(s_ib_plain > 0 && !ctx->irq_saved && !ctx->resident_task && ctx->resident_ovl < 200 &&
+                         ctx->image_id != SPU_RESOLVER_ONLY_IMAGE_ID && !s_task_elf_count && !s_task_entry_count &&
+                         pc - SPURS_PM_EXIT_TO_KERNEL_LS > SPURS_TASKSET_PM_SYSCALL_LS - SPURS_PM_EXIT_TO_KERNEL_LS &&
+                         pc != SPU_JOB_RETURN_LS && !__atomic_load_n(&g_spu_stack_reset_count, __ATOMIC_ACQUIRE), 1)) {
+        const uint32_t rgen = __atomic_load_n(&s_registry_count, __ATOMIC_ACQUIRE);
+        const spu_dcache_ent* e = spu_dcache_slot(id, pc);
+        if (__builtin_expect(spu_dcache_match(e, ctx, id, pc, rgen), 1)) {
+            ctx->pc = pc;
+            if (e->reloc) ctx->reloc_delta = e->reloc_delta;
+#if defined(__clang__)
+            __attribute__((musttail)) return e->fn(ctx);
+#else
+            e->fn(ctx);
+            return;
+#endif
+        }
+    }
+    /* With a tail call here too, a loop of such branches keeps the host stack level. */
+#if defined(__clang__)
+    __attribute__((musttail)) return spu_indirect_branch_full(ctx);
+#else
+    spu_indirect_branch_full(ctx);
+#endif
+}
+
+static void spu_indirect_branch_full(spu_context* ctx)
+{
+    if (s_ib_plain < 0) s_ib_plain = spu_ib_plain_read();
     /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
      * of a computed pointer (e.g. a packed handle like 0x7a028803) are ignored.
      * Without this, any indirect branch through such a value fails the lookup

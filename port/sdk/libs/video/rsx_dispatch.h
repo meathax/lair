@@ -178,6 +178,9 @@ int rsx_dispatch_is_store(u32 method);
  * upload window: rsx_dispatch_method on each, at once. 0 (nothing done) for
  * a run it does not take. */
 int rsx_dispatch_upload_run(rsx_dispatch* rsx, u32 method, u32 count, const u8* be);
+/* `count` INLINE_ARRAY words, big-endian at `be`: rsx_dispatch_method on each,
+ * at once. 0 (nothing done) when they do not all fit. */
+int rsx_dispatch_inline_run(rsx_dispatch* rsx, u32 count, const u8* be);
 
 /* ---- decoded state getters -------------------------------------------- */
 

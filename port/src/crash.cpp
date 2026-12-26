@@ -1,5 +1,6 @@
 /* A crash leaves crash.txt (what, where, and the guest thread's state) and crash.dmp in the working folder. */
 #include "lair.h"
+#include "host_input.h"
 #include <windows.h>
 #include <dbghelp.h>
 #include <stdio.h>
@@ -12,7 +13,7 @@ extern "C" const char* g_last_hle_name;
 
 static void where(FILE* f, const void* a)
 {
-    HMODULE m = NULL; char p[MAX_PATH] = "?";
+    HMODULE m = NULL; char p[1024] = "?";
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m);
     if (m) GetModuleFileNameA(m, p, sizeof p);
     const char* n = strrchr(p, '\\'); fprintf(f, "%s+0x%llX", n ? n + 1 : p, (unsigned long long)((const char*)a - (const char*)m));
@@ -22,15 +23,19 @@ static void where(FILE* f, const void* a)
 void lair_symbols(void)
 {
     static LONG done = 0; if (InterlockedExchange(&done, 1)) return;
-    char p[MAX_PATH] = ""; GetModuleFileNameA(NULL, p, sizeof p); if (char* s = strrchr(p, '\\')) *s = 0;
+    char p[1024] = ""; GetModuleFileNameA(NULL, p, sizeof p); if (char* s = strrchr(p, '\\')) *s = 0;
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS); SymInitialize(GetCurrentProcess(), p, TRUE);
 }
 
-static volatile LONG s_once = 0;
+static volatile LONG s_owner = 0;        /* the thread that writes the report; the others wait for the end */
 static LONG WINAPI on_crash(EXCEPTION_POINTERS* ep)
 {
-    if (InterlockedExchange(&s_once, 1)) { Sleep(INFINITE); }
-    FILE* outs[2] = { stderr, fopen("crash.txt", "w") };
+    const LONG me = (LONG)GetCurrentThreadId(), was = InterlockedCompareExchange(&s_owner, me, 0);
+    if (was == me) TerminateProcess(GetCurrentProcess(), 3);      /* the report itself failed: a game that stands still is worse than half a report */
+    if (was) Sleep(INFINITE);
+    lair_host_input_stop();      /* Windows gets its Sticky Keys shortcut back, whatever becomes of the report */
+    FILE* outs[2] = { fopen("crash.txt", "w"), stderr };
+    if (outs[0]) setvbuf(outs[0], NULL, _IONBF, 0);        /* what is written stays, even if the rest of the report fails */
     for (FILE* f : outs) {
         if (!f) continue;
         const EXCEPTION_RECORD* r = ep->ExceptionRecord;
@@ -54,7 +59,7 @@ static LONG WINAPI on_crash(EXCEPTION_POINTERS* ep)
         }
         fflush(f);
     }
-    if (outs[1]) fclose(outs[1]);
+    if (outs[0]) fclose(outs[0]);
     ppu_report_guest_lrs();
     HANDLE h = CreateFileA("crash.dmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h != INVALID_HANDLE_VALUE) {

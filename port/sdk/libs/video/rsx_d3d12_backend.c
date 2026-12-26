@@ -7919,8 +7919,9 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     if (rsx_present_thread_requested()) rsx_present_thread_unsupported("d3d12", NULL);
     /* The register-file draw engine (rsx_d3d12_engine.c) is the default path,
      * as it is on Metal: every title-specific rendering fix lives there.
-     * PS3RECOMP_RSX_ENGINE=vtable, or a device the engine cannot bring up,
-     * falls through to the rsx_state path below. */
+     * PS3RECOMP_RSX_ENGINE=vtable asks for the rsx_state path below. A device
+     * the engine cannot bring up is a failure the host hears of: the old path
+     * needs the same device and draws next to nothing of a real title. */
     /* RSX_BACKEND=vulkan: the same draw engine over Vulkan (rsx_vulkan_engine.c);
      * D3D12 when it cannot come up. */
     if (rsx_vulkan_engine_wanted()) {
@@ -7928,6 +7929,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         fprintf(stderr, "[RSX] Vulkan unavailable; using D3D12\n");
     }
     if (rsx_d3d12_engine_init(width, height, title) == 0) return 0;
+    { const char* e = getenv("PS3RECOMP_RSX_ENGINE");
+      if (!e || !*e || strcmp(e, "dispatch") == 0) return -1; }
     memset(&s_d3d, 0, sizeof(s_d3d));
     s_d3d.width = width;
     s_d3d.height = height;

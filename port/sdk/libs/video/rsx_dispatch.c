@@ -534,6 +534,19 @@ int rsx_dispatch_is_store(u32 method)
     }
 }
 
+/* `count` INLINE_ARRAY words, big-endian at `be`: rsx_dispatch_method on each,
+ * at once. The FIFO holds them in the byte order inline_data wants. 0 (nothing
+ * done) when they do not all fit, which the word by word path sorts out. */
+int rsx_dispatch_inline_run(rsx_dispatch* rsx, u32 count, const u8* be)
+{
+    if (!count || count > (RSX_DSP_INLINE_MAX_BYTES - rsx->inline_len) / 4u) return 0;
+    memcpy(rsx->inline_data + rsx->inline_len, be, count * 4u);
+    rsx->inline_len += count * 4u;
+    u32 last; memcpy(&last, be + (count - 1u) * 4u, 4);
+    rsx->regs[M_INLINE_ARRAY >> 2] = ps3_bswap32(last);
+    return 1;
+}
+
 /* RSX_UPLOAD_SAME=0: an upload run counts as a change of the constants or
  * the program even where every word it wrote was there already, as a word by
  * word upload does. */

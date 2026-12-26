@@ -2675,6 +2675,26 @@ static void spurs_scheduler_retire(u32 ea)
     ReleaseSRWLockExclusive(&s_workload_registry_lock);
 }
 
+/* Leave spurs_api_lock after a ready count was set to `value`. The coordinator
+ * is woken only for an SPU that could take the work now: `busy` changes under
+ * si->lock alone, and an SPU whose module ends picks its next workload itself
+ * under that lock (spurs_pm_worker), so a busy one sees the new count then. A
+ * title sets a count for every job it queues, mostly while all SPUs are busy.
+ * The probing scheduler (SPURS_IDLE_PROBE not 0) hands work out in the
+ * coordinator only, which is then always woken. */
+static void spurs_ready_unlock(struct SpursInst* si, u32 value)
+{
+    int wake = !spurs_real_admission();
+    if (value) for (u32 sn = 0; sn < si->nspus; sn++) wake |= !si->slots[sn].busy;
+    if (!wake) {
+        ReleaseSRWLockExclusive(&s_workload_registry_lock);
+        ReleaseSRWLockExclusive(&si->lock);
+        return;
+    }
+    if (value) spurs_api_kick(si);
+    spurs_api_unlock(si);
+}
+
 s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
                              u32 value)
 {
@@ -2697,8 +2717,7 @@ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
             printf("[cellSpurs] ReadyCountStore further logs suppressed\n");
         if (_n <= 32) _n++;
     }
-    if (value) spurs_api_kick(si);
-    spurs_api_unlock(si);
+    spurs_ready_unlock(si, value);
     return CELL_OK;
 }
 
@@ -2720,10 +2739,9 @@ static s32 spurs_ready_exchange(CellSpurs* spurs, CellSpursWorkloadId wid,
         vm_base[si->ea + wkl_ready_off(wid)] = (u8)value;
         s_workloads[wid].readyCount = value;
         ef_line_end(si->ea);
-        if (value) spurs_api_kick(si);
-    } else spu_lockline_unlock();
+    } else { spu_lockline_unlock(); value = 0; }   /* nothing raised */
     vm_write32((u32)(uintptr_t)old, previous);
-    spurs_api_unlock(si);
+    spurs_ready_unlock(si, value);
     return CELL_OK;
 }
 

@@ -1308,6 +1308,17 @@ static void gcm_intr_main(void* unused)
 #endif
 }
 
+/* What the FIFO walker has stopped at, for whoever supplies it to wake it:
+ * the guest address of the self-JUMP it stands on, and the label an ACQUIRE
+ * waits for (address << 32 | value). 0 = nothing. The walker announces the
+ * wait, issues a full fence and looks once more; the supplier writes, issues a
+ * full fence and reads the announcement. One of the two therefore always sees
+ * the other, and a wake is never lost. The walker takes both back at the start
+ * of each pass. Writers that do not look here are found by the host's poll. */
+static u32 s_park_wait_ea;
+static u64 s_label_wait;
+static void gcm_walker_wake(void);   /* signals the kick event, if any; below */
+
 void ppu_gcm_pump(void)
 {
     /* Nothing pending -- the case at nearly every HLE call, from the game
@@ -1381,6 +1392,10 @@ void ppu_gcm_pump(void)
             g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
     }
     GCM_PUMP_LEAVE();
+    /* A handler may have written the label the walker waits for (s_label_wait). */
+    atomic_thread_fence(memory_order_seq_cst);
+    const u64 wait = __atomic_load_n(&s_label_wait, __ATOMIC_RELAXED);
+    if (wait && vm_read32((u32)(wait >> 32)) == (u32)wait) gcm_walker_wake();
 }
 
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
@@ -2289,6 +2304,11 @@ static void gcm_ref_push_at(u32 v, u32 getoff);
 #define GCM_SPU_BLK_N 16
 static struct { u32 io_start, io_end; } s_spu_blk[GCM_SPU_BLK_N];
 static int s_spu_blk_w = 0;
+/* GCM_SPU_BLOCKS=0: do not record them (read before the hook is set). Only a FIFO
+ * resync reads the record, and keeping it costs every SPU PUT a search of the
+ * IO mappings and a write to a line all SPU threads share. Without it a resync
+ * lands on `put`. */
+static int s_spu_blk_on = 1;
 
 /* EA -> IO through the mapping list (range lookup; the by-ea helper is exact). */
 static u32 gcm_ea2io_range(u32 ea, u32* room)
@@ -2312,6 +2332,8 @@ void gcm_forget_spu_blocks(void)
 {
     memset(s_spu_blk, 0, sizeof s_spu_blk);
     s_spu_blk_w = 0;
+    const char* e = getenv("GCM_SPU_BLOCKS");
+    s_spu_blk_on = !(e && *e == '0');
 }
 
 /* PS3RECOMP_GCM_SPU_PUT_KICK=1 (default off; read once): an SPU transfer that
@@ -2323,7 +2345,6 @@ void gcm_forget_spu_blocks(void)
  * after the transfer has landed, so the woken walker reads the new put. */
 static int s_spu_put_kick = -1;
 static _Atomic unsigned long long s_spu_put_kicks;
-static void gcm_walker_wake(void);   /* signals the kick event, if any; below */
 static int gcm_spu_put_kick_on(void)
 {
     if (s_spu_put_kick < 0) {
@@ -2341,7 +2362,14 @@ void gcm_note_spu_put(u32 ea, u32 size)
         atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
         gcm_walker_wake();
     }
-    if (!size || size > 0x40000u) return;
+    /* The transfer wrote over the self-JUMP the walker stands on, a hole an SPU
+     * job was to fill (s_park_wait_ea). The exchange makes it one wake per stop. */
+    atomic_thread_fence(memory_order_seq_cst);
+    u32 park = __atomic_load_n(&s_park_wait_ea, __ATOMIC_RELAXED);
+    if (park && park - ea < size &&
+        __atomic_compare_exchange_n(&s_park_wait_ea, &park, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        gcm_walker_wake();
+    if (!s_spu_blk_on || !size || size > 0x40000u) return;
     u32 room = 0;
     u32 io = gcm_ea2io_range(ea, &room);
     if (io == 0xFFFFFFFFu || size > room) return;   /* not in RSX-visible memory */
@@ -3276,6 +3304,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * own command ring, so everything after the jump (including the reference
      * writes its waits spin on) silently never executed. */
     const u32 pass = __atomic_add_fetch(&s_walk_started, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&s_park_wait_ea, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_label_wait, 0ull, __ATOMIC_RELAXED);
     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
     /* The words behind `put` were stored by another thread (the title, or the
      * recycle below) before it stored `put`. On x86 the hardware keeps loads
@@ -3676,6 +3706,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                       }
                   }
+                  if (s_fifo_getoff == tgt) {   /* still here: announce it (s_park_wait_ea) */
+                      __atomic_store_n(&s_park_wait_ea, ea, __ATOMIC_RELAXED);
+                      atomic_thread_fence(memory_order_seq_cst);
+                      if (vm_read32(ea) != w) gcm_walker_wake();   /* patched meanwhile: the next pass goes on */
+                  }
                   why = "parked";
                   s_park_pass = 1;
                   break;
@@ -3762,6 +3797,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     { static int sn = 0, recdbg = -1; if (recdbg < 0) recdbg = getenv("GCM_RECDBG") ? 1 : 0;
                       if (recdbg && PS3_LOG_FIRST(sn, 12))
                         fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
+                    if (m == 0x68u && vm_read32(la) != v) {   /* announce the wait, then look again below (s_label_wait) */
+                        __atomic_store_n(&s_label_wait, (u64)la << 32 | v, __ATOMIC_RELAXED);
+                        atomic_thread_fence(memory_order_seq_cst);
+                    }
                     /* PS3_FTRACE: an acquire this walker sat on is satisfied now. */
                     if (m == 0x68u && s_ft_sema_t0 && vm_read32(la) == v) {
                         ps3_ft_span(PS3_FT_SEMA, 0, s_sema_offset, v, s_ft_sema_t0, ps3_ft_now());
@@ -4285,6 +4324,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
     AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
     gcm_ref_publish_one();
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    /* The pass stopped for the host to present this flip. What follows it (a
+     * title's user command, for one) is ready: no sleep before the next pass. */
+    if (s_fifo_getoff != put && !strcmp(why, "flip")) gcm_walker_wake();
 }
 
 /* FIFO command-buffer-full callback body. The title's inline gcmReserve calls

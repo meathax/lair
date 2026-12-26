@@ -25,10 +25,15 @@ struct HostPad {
 };
 
 void lair_host_input_start(void);
+void lair_host_input_stop(void);                   /* the game ends: gives Windows its Sticky Keys shortcut back, for good. By itself at a normal exit; takes no lock */
 void lair_host_pad(HostPad* out);                  /* any thread; takes the mouse movement */
 void lair_host_mouse(float* dx, float* dy);        /* takes the mouse movement up to this moment */
 void lair_host_pad_peek(HostPad* out);             /* leaves it */
 void lair_host_rumble(int small_on, int large);    /* as the console's two motors: on/off and 0..255 */
+/* One short shake that dies away: the heavy and the light motor 0..1, how long in ms. Any thread, once per event, not every
+ * frame. Pulses at the same time do not add up, the stronger is felt. Nothing in a menu, when paused, in the background or
+ * with keyboard and mouse. */
+void lair_host_rumble_pulse(float low, float high, int ms);
 /* Choosing a new button or key: after _capture(true) the next one pressed is kept (0..15 a pad button, the bit number of
  * its H_*; 0x100 + a Windows key code otherwise); -1 until then. */
 void lair_host_capture(bool on);

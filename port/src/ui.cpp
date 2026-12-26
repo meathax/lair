@@ -8,6 +8,7 @@
 #include "glyphs.h"
 #include "rsx_draw_engine.h"
 #include "rsx_host_mouse.h"
+#include "../misc/osk_native.h"
 #include "../third_party/imgui/imgui.h"
 #include "../third_party/imgui/imgui_internal.h"
 #include "../third_party/imgui/backends/imgui_impl_dx12.h"
@@ -46,7 +47,7 @@ static const char* const k_does[B_COUNT] = {
 
 /* ---- state ---------------------------------------------------------------------------------- */
 
-enum Mode { M_CLOSED, M_PAGES, M_BUTTONS, M_CAPTURE, M_QUIT, M_RESET };
+enum Mode { M_CLOSED, M_PAGES, M_BUTTONS, M_CAPTURE, M_QUIT, M_RESET, M_TEXT };
 static Mode s_mode = M_CLOSED, s_back = M_CLOSED;
 static int s_page, s_row[N_PAGES], s_brow, s_bcol, s_yes;
 static bool s_resume;                             /* we pressed Pause to open: press Back again when closing */
@@ -186,7 +187,7 @@ static void backdrop(float W, float H, float a)
 /* ---- navigation -------------------------------------------------------------------------------- */
 
 struct Nav { bool u[U_COUNT]; int dx, dy; bool fast; bool mouse, click, held; float mx, my; int wheel; };
-static Nav s_nav;
+static Nav s_nav; static bool s_lb_was;           /* the left mouse button was down */
 
 static void navigate(float dt)
 {
@@ -202,8 +203,8 @@ static void navigate(float dt)
     const bool front = lair_host_focused();
     if (front && (abs(p.x - last.x) + abs(p.y - last.y)) > 1) shown = 3; else shown -= dt;
     last = p; if (front) { ScreenToClient(own, &p); GetClientRect(own, &rc); }
-    static bool was; const bool lb = front && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    n.mouse = front && shown > 0 && PtInRect(&rc, p); n.held = lb && n.mouse; n.click = n.held && !was; was = lb; if (n.held) shown = 3;
+    const bool lb = front && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    n.mouse = front && shown > 0 && PtInRect(&rc, p); n.held = lb && n.mouse; n.click = n.held && !s_lb_was; s_lb_was = lb; if (n.held) shown = 3;
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     if (rc.right > 0 && rc.bottom > 0) { n.mx = (p.x * ds.x / rc.right - OX) / K; n.my = (p.y * ds.y / rc.bottom - OY) / K; }
     n.wheel = rsx_host_mouse_take_wheel();
@@ -337,7 +338,7 @@ static void buttons(float a, float dt)
         wrapped(640, 648, 20, 900, cream(a), s_bcol ? "Press the new key or mouse button. Esc leaves it as it was." : "Press the new button on the controller. Esc leaves it as it was.");
         const int v = lair_host_captured();
         if (v < 0) return;
-        lair_host_capture(false); memcpy(s_seen, s_pad.ui_presses, sizeof s_seen); s_mode = M_BUTTONS;
+        lair_host_capture(false); memcpy(s_seen, s_pad.ui_presses, sizeof s_seen); s_lb_was = true; s_mode = M_BUTTONS;
         if (v == 0x100 + VK_ESCAPE || (v >= 0x100) != (s_bcol > 0)) return;
         if (!s_bcol) { for (int i = 0; i < B_PAD; i++) if (i != s_brow && lair_pad[i] == v) lair_pad[i] = lair_pad[s_brow]; lair_pad[s_brow] = v; }      /* the two swap */
         else { const int key = v & 0xFF; for (auto& k : lair_key) for (int& o : k) if (o == key) o = 0; lair_key[s_brow][s_bcol - 1] = key; }
@@ -345,7 +346,7 @@ static void buttons(float a, float dt)
     }
     prompt(60, 676, G_B, VK_ESCAPE, "Back", a, false); prompt(1220, 676, G_A, VK_RETURN, "Change", a, true); prompt(1000, 676, G_X, VK_DELETE, "All Defaults", a, true);
     if (s_nav.u[U_BACK]) { go(M_PAGES); return; }
-    if (s_nav.u[U_RESET]) { lair_buttons_default(); lair_settings_save(); }
+    if (s_nav.u[U_RESET]) { s_yes = 0; s_back = M_BUTTONS; go(M_RESET); return; }
     if (s_nav.u[U_OK] || (s_nav.click && over(x0, top - step, x1, y1))) { lair_host_capture(true); s_mode = M_CAPTURE; }
 }
 
@@ -361,8 +362,79 @@ static void question(float a, float dt, const char* t, const char* detail)
     if (s_nav.u[U_BACK] || (ok && !s_yes)) { if (back == M_CLOSED) close_menu(); else go(back); return; }
     if (!ok) return;
     if (m == M_QUIT) { ps3_host_quit("the player quit"); return; }
-    for (int i = 0; i < S_COUNT; i++) lair_setting_put(i, lair_setting_defs[i].def);
-    lair_buttons_default(); lair_settings_save(); go(M_PAGES);
+    if (back != M_BUTTONS) for (int i = 0; i < S_COUNT; i++) lair_setting_put(i, lair_setting_defs[i].def);
+    lair_buttons_default(); lair_settings_save(); go(back);
+}
+
+/* ---- the game asks for a line of text (its codes) ---------------------------------------------------- */
+
+static SRWLOCK s_osk_lock = SRWLOCK_INIT; static OskNativeRequest s_osk_asked;       /* written by the game's thread */
+static volatile LONG s_osk_on; static OskNativeRequest s_osk; static std::string s_line;
+static int s_kx, s_ky; static bool s_caps, s_key_was[256];
+
+static bool key_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static std::string utf8(const uint16_t* t) { char b[1600]; const int n = WideCharToMultiByte(CP_UTF8, 0, (LPCWCH)t, -1, b, sizeof b, NULL, NULL); return n > 0 ? b : ""; }
+static void line_open(void)
+{
+    AcquireSRWLockShared(&s_osk_lock); s_osk = s_osk_asked; ReleaseSRWLockShared(&s_osk_lock);
+    s_line.clear(); for (const uint16_t* p = s_osk.initial; *p; p++) if (*p >= 32 && *p < 127) s_line += (char)*p;
+    for (int i = 0; i < 256; i++) s_key_was[i] = key_down(i);                       /* the key that chose the entry is still down */
+    s_kx = s_ky = 0; s_caps = s_resume = false; go(M_TEXT);
+}
+static void line_close(bool ok)
+{
+    uint16_t t[513]; uint32_t n = 0; for (const char c : s_line) if (n < 512) t[n++] = (uint8_t)c;
+    InterlockedExchange(&s_osk_on, 0); go(M_CLOSED); osk_native_did_finish(s_osk.token, ok ? 0 : 1, t, n);
+}
+static void line_page(float a)
+{
+    static const char* const rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm,.-" };
+    static const char* const last[4] = { "Capitals", "Space", "Delete", "Done" };
+    const auto put = [](char c) { if (s_line.size() < s_osk.limit) s_line += c; };
+    const auto cut = [] { if (!s_line.empty()) s_line.pop_back(); };
+    /* A keyboard types; what its letters mean in a menu does not count here. */
+    int done = 0; const bool shift = key_down(VK_SHIFT), typing = lair_host_focused() && !key_down(VK_CONTROL) && !key_down(VK_MENU);
+    for (int k = 8; k < 256; k++) {
+        const bool d = key_down(k), hit = d && !s_key_was[k] && typing; s_key_was[k] = d; if (!hit) continue;
+        if (k >= 'A' && k <= 'Z') put((char)(shift ? k : k + 32)); else if (k >= '0' && k <= '9') put((char)k);
+        else if (k >= VK_NUMPAD0 && k <= VK_NUMPAD9) put((char)('0' + k - VK_NUMPAD0));
+        else if (k == VK_SPACE) put(' '); else if (k == VK_BACK) cut(); else if (k == VK_RETURN) done = 1; else if (k == VK_ESCAPE) done = -1;
+    }
+    const bool kb = s_pad.kind == HK_KEYBOARD; if (kb) { for (bool& u : s_nav.u) u = false; s_nav.dx = s_nav.dy = 0; }
+
+    const std::string ask = utf8(s_osk.message); if (!ask.empty()) text(640, 160, 32, cream(a), ask.c_str(), .5f);
+    frame(290, 210, 990, 266, a);
+    const float w = text(640, 238, 30, cream(a), s_line.c_str(), .5f, false);
+    if (fmodf(s_time, 1.0f) < .55f) D->AddRectFilled(P(642 + w * .5f, 222), P(644 + w * .5f, 254), gold(a));
+
+    s_ky = (s_ky + s_nav.dy + 5) % 5; s_kx = (s_kx + s_nav.dx + 10) % 10; int hit = -1;
+    for (int y = 0; y < 5; y++) for (int x = 0; x < (y < 4 ? 10 : 4); x++) {
+        const float cw = y < 4 ? 64.f : 160.f, cx = 320 + (x + .5f) * cw, cy = 316 + y * 58.f;
+        if (over(cx - cw * .5f, cy - 27, cx + cw * .5f, cy + 27)) { s_ky = y; s_kx = y < 4 ? x : x * 5 / 2 + 1; if (s_nav.click) hit = y * 10 + x; }
+        const bool on = y == s_ky && (y < 4 ? x == s_kx : x == s_kx * 2 / 5) && (!kb || s_nav.mouse);
+        if (on && s_nav.u[U_OK]) hit = y * 10 + x;
+        if (on) strip(art(T_STRIP), cx - cw * .5f, cy - 20, cx + cw * .5f, cy + 20, cw * .3f, art(T_STRIP) ? rgba(255, 255, 255, .92f * a) : gold(.85f * a));
+        char one[2] = { 0, 0 }; if (y < 4) { one[0] = rows[y][x]; if (s_caps && one[0] >= 'a' && one[0] <= 'z') one[0] -= 32; }
+        text(cx, cy, y < 4 ? 30.f : 25.f, on ? rgba(24, 10, 2, a) : y == 4 && !x && s_caps ? gold(a) : cream(a), y < 4 ? one : last[x], .5f, y == 4, NULL, on ? 0 : .75f);
+    }
+    if (hit >= 40) { if (hit == 40) s_caps = !s_caps; else if (hit == 41) put(' '); else if (hit == 42) cut(); else done = 1; }
+    else if (hit >= 0) { char c = rows[hit / 10][hit % 10]; if (s_caps && c >= 'a' && c <= 'z') c -= 32; put(c); }
+    if (s_nav.u[U_RESET]) cut(); if (s_nav.u[U_BACK]) done = -1;
+
+    prompt(60, 676, G_B, VK_ESCAPE, "Cancel", a, false);
+    if (!kb) prompt(1000, 676, G_X, VK_BACK, "Delete", a, true); prompt(1220, 676, G_A, VK_RETURN, kb ? "Done" : "Select", a, true);
+    if (done) line_close(done > 0);
+}
+
+/* ---- a save file that could not be read or written ----------------------------------------------------- */
+
+static volatile LONG s_bad_file; static volatile LONG64 s_bad_until;                 /* 1 reading, 2 writing */
+static bool bad_file(void) { return (LONG64)GetTickCount64() < s_bad_until; }
+static void bad_file_line(void)
+{
+    frame(230, 34, 1050, 90, 1);
+    wrapped(640, 62, 21, 790, cream(1), s_bad_file == 2 ? "The game could not be saved: the drive is full, or another program holds the file."
+                                                        : "A saved game could not be read: another program may hold the file.");
 }
 
 /* ---- once per shown frame -------------------------------------------------------------------------- */
@@ -374,10 +446,12 @@ static void step(const rsx_overlay_frame* f, float dt)
     ImGuiIO& io = ImGui::GetIO(); const float W = io.DisplaySize.x, H = io.DisplaySize.y;
     D = ImGui::GetBackgroundDrawList(); K = H / 720; if (W / H < 16 / 9.0f) K = W / 1280; OX = (W - 1280 * K) * .5f; OY = (H - 720 * K) * .5f;
     s_time += dt; navigate(dt);
-    if (s_nav.u[U_TOGGLE] && s_mode != M_CAPTURE) {
+    if (s_nav.u[U_TOGGLE] && s_mode != M_CAPTURE && s_mode != M_TEXT) {
         if (s_mode == M_CLOSED) { s_resume = lair_in_play(); if (s_resume) lair_press(PS_START, 120); go(M_PAGES); } else { lair_host_capture(false); close_menu(); }
     }
     if (const LONG ask = InterlockedExchange(&s_ask, 0)) if (s_mode == M_CLOSED) { s_resume = false; s_yes = 0; s_back = M_CLOSED; for (bool& u : s_nav.u) u = false; s_nav.dx = s_nav.dy = 0; go(ask == 1 ? M_PAGES : M_QUIT); }
+    if (s_osk_on && s_mode == M_CLOSED) { line_open(); for (bool& u : s_nav.u) u = false; s_nav.dx = s_nav.dy = 0; }
+    else if (!s_osk_on && s_mode == M_TEXT) go(M_CLOSED);                        /* the game gave up waiting */
     if (s_mode == M_CLOSED) s_fade = 0; else if ((s_fade += dt * 6) > 1) s_fade = 1;
     if (s_mode != M_CLOSED) {
         backdrop(W, H, (s_mode == M_QUIT && s_back == M_CLOSED ? .6f : 1.0f) * s_fade);
@@ -385,10 +459,13 @@ static void step(const rsx_overlay_frame* f, float dt)
         case M_PAGES: pages(s_fade, dt); break;
         case M_BUTTONS: case M_CAPTURE: buttons(s_fade, dt); break;
         case M_QUIT: question(s_fade, dt, "Quit to Windows?", "Progress since the last save is lost."); break;
-        case M_RESET: question(s_fade, dt, "Restore All Defaults?", "Every setting and every button goes back to how it came."); break;
+        case M_RESET: if (s_back == M_BUTTONS) question(s_fade, dt, "Restore the Buttons?", "Every button and key goes back to how it came.");
+                      else question(s_fade, dt, "Restore All Defaults?", "Every setting and every button goes back to how it came."); break;
+        case M_TEXT: line_page(s_fade); break;
         default: break;
         }
     }
+    if (bad_file()) bad_file_line();
     if (lair_set[S_SHOW_FPS]) { char b[32]; snprintf(b, sizeof b, "%.0f FPS", s_fps); text(12 - OX / K, 18 - OY / K, 20, gold(.95f), b, 0, false); }
 }
 
@@ -407,14 +484,22 @@ static void loudness(void)
     const float v = lair_set[S_VOLUME] * .01f;
     g_audio_gain = lair_set[S_MUTE_BACK] && !lair_host_focused() ? 0 : v * v;
 }
-static void background_pause(void)
+/* Pauses when nobody is at the controls: another program is in front, or the controller in use went away. A mission that only
+ * begins then is paused too, after a second, when it takes the button. Never twice while play goes on: Start would also end
+ * the pause. */
+static void unattended_pause(bool pad_lost)
 {
-    static bool front = true; const bool now = lair_host_focused();
-    if (front && !now && lair_set[S_PAUSE_BACK] && s_mode == M_CLOSED && lair_in_play()) lair_press(PS_START, 120);
-    front = now;
+    static bool was, done; static ULONGLONG since; const ULONGLONG t = GetTickCount64();
+    const bool nobody = lair_host_focused() ? pad_lost : lair_set[S_PAUSE_BACK] != 0;
+    if (!nobody || s_mode != M_CLOSED || !lair_in_play()) { since = 0; done = false; }
+    else {
+        if (!since) since = t;
+        if (!done && (!was || t - since > 1000)) { done = true; lair_press(PS_START, 250); }
+    }
+    was = nobody;
 }
 
-void lair_ui_background(void) { background_pause(); loudness(); }
+void lair_ui_background(bool pad_lost) { unattended_pause(pad_lost); loudness(); }
 
 static ImGuiContext* s_ctx; static ID3D12DescriptorHeap* s_heap; static UINT s_inc; static std::vector<int> s_free; static DXGI_FORMAT s_fmt; static bool s_failed;
 
@@ -454,9 +539,9 @@ static void on_frame(const rsx_overlay_frame* f, void*)
     float dt = (float)((double)(q.QuadPart - s_ql.QuadPart) / (double)s_qf.QuadPart); s_ql = q;
     static float acc; static int cnt; acc += dt; if (++cnt, acc >= .5f) { s_fps = cnt / acc; acc = 0; cnt = 0; }
     if (dt > .1f) dt = .1f; if (dt < .0005f) dt = .0005f;
-    pointer();
+    pointer(); lair_settings_follow_screen();
     /* nothing of ours on screen: only look for the keys that open it */
-    if (s_mode == M_CLOSED && !s_ask && !lair_set[S_SHOW_FPS]) { HostPad p; lair_host_pad_peek(&p); if (p.ui_presses[U_TOGGLE] == s_seen[U_TOGGLE]) { memcpy(s_seen, p.ui_presses, sizeof s_seen); return; } }
+    if (s_mode == M_CLOSED && !s_ask && !s_osk_on && !bad_file() && !lair_set[S_SHOW_FPS]) { HostPad p; lair_host_pad_peek(&p); if (p.ui_presses[U_TOGGLE] == s_seen[U_TOGGLE]) { memcpy(s_seen, p.ui_presses, sizeof s_seen); return; } }
     if (f->api != RSX_OVERLAY_D3D12 || !f->width || !f->height || !ready(f)) return;
     ImGuiIO& io = ImGui::GetIO(); io.DeltaTime = dt; io.DisplaySize = ImVec2((float)f->width, (float)f->height);
     ImGui_ImplDX12_NewFrame(); ImGui::NewFrame(); step(f, dt); ImGui::Render();
@@ -464,8 +549,21 @@ static void on_frame(const rsx_overlay_frame* f, void*)
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
 }
 
+/* Called by the game's own threads: they leave a request here and go on. */
+extern "C" void (*g_osk_host_open)(const OskNativeRequest*); extern "C" void (*g_osk_host_close)(uint64_t);
+extern "C" void (*g_savedata_error_hook)(int is_save);
+static void osk_open(const OskNativeRequest* r)
+{
+    AcquireSRWLockExclusive(&s_osk_lock); s_osk_asked = *r; ReleaseSRWLockExclusive(&s_osk_lock);
+    osk_native_did_open(r->token);                               /* at once: the game waits for this without a time limit */
+    if (s_failed) osk_native_did_finish(r->token, 1, NULL, 0); else InterlockedExchange(&s_osk_on, 1);
+}
+static void osk_close(uint64_t) { InterlockedExchange(&s_osk_on, 0); }
+static void save_error(int is_save) { InterlockedExchange(&s_bad_file, is_save ? 2 : 1); InterlockedExchange64(&s_bad_until, (LONG64)GetTickCount64() + 8000); }
+
 void lair_ui_start(void)
 {
+    g_osk_host_open = osk_open; g_osk_host_close = osk_close; g_savedata_error_hook = save_error;
     rsx_host_window_escape_closes(0);
     rsx_overlay_set(on_frame, NULL);
 }

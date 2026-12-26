@@ -67,15 +67,78 @@ static void mouse_apply(HWND hwnd)
 
 void rsx_host_mouse_hide(int on) { InterlockedExchange(&s_hide, on ? 1 : 0); }
 
-void rsx_host_mouse_attach(void* hwnd)
+/* Count one event of the mouse. 1 when a button was let go while the cursor
+ * is asked for and not held: mouse_apply may take it now (the click that
+ * brought the window in front, wherever the pointer is). */
+static int raw_input(HRAWINPUT h)
+{
+    RAWINPUT ri;
+    UINT size = sizeof ri;
+    if (!s_held && !s_want) return 0;
+    if (GetRawInputData(h, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1 ||
+        ri.header.dwType != RIM_TYPEMOUSE) return 0;
+    if (!s_held)
+        return (ri.data.mouse.usButtonFlags &
+                (RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_UP)) != 0;
+    if (!(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+        InterlockedExchangeAdd(&s_dx, ri.data.mouse.lLastX);
+        InterlockedExchangeAdd(&s_dy, ri.data.mouse.lLastY);
+    }
+    if (ri.data.mouse.usButtonFlags & RI_MOUSE_WHEEL)
+        InterlockedExchangeAdd(&s_wheel, (SHORT)ri.data.mouse.usButtonData);
+    return 0;
+}
+
+static int raw_register(HWND target, DWORD flags)
 {
     RAWINPUTDEVICE rid;
-    s_hwnd = (HWND)hwnd;
     rid.usUsagePage = 0x01;   /* generic desktop */
     rid.usUsage = 0x02;       /* mouse */
-    rid.dwFlags = 0;
-    rid.hwndTarget = s_hwnd;
-    RegisterRawInputDevices(&rid, 1, sizeof rid);
+    rid.dwFlags = flags;
+    rid.hwndTarget = target;
+    return RegisterRawInputDevices(&rid, 1, sizeof rid) != 0;
+}
+
+/* The motion is counted on a thread of its own. The window's takes its
+ * messages between two frames of drawing: what the mouse did meanwhile
+ * reached the port late, and unevenly when frames are heavy. The cursor,
+ * the clip and s_held stay the window's thread's. */
+static int s_raw;   /* the thread has the mouse */
+static LRESULT CALLBACK raw_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_INPUT && raw_input((HRAWINPUT)lp)) PostMessageA(s_hwnd, MSG_APPLY, 0, 0);
+    return DefWindowProcA(hwnd, msg, wp, lp);   /* (a WM_INPUT's cleanup too) */
+}
+static DWORD WINAPI raw_thread(LPVOID ready)
+{
+    WNDCLASSA wc = {0};
+    wc.lpfnWndProc = raw_wndproc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "ps3recomp_raw_mouse";
+    RegisterClassA(&wc);
+    const HWND w = CreateWindowExA(0, wc.lpszClassName, "", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    /* INPUTSINK: this window is never in front. Only what comes while the
+     * cursor is held is counted. */
+    const int ok = w && raw_register(w, RIDEV_INPUTSINK);
+    s_raw = ok;
+    SetEvent((HANDLE)ready);
+    if (!ok) { if (w) DestroyWindow(w); return 0; }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    MSG m;
+    while (GetMessageA(&m, NULL, 0, 0) > 0) DispatchMessageA(&m);
+    return 0;
+}
+
+void rsx_host_mouse_attach(void* hwnd)
+{
+    s_hwnd = (HWND)hwnd;
+    if (!s_raw) {
+        HANDLE ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE t = ready ? CreateThread(NULL, 0, raw_thread, ready, 0, NULL) : NULL;
+        if (t) { WaitForSingleObject(ready, INFINITE); CloseHandle(t); }
+        if (ready) CloseHandle(ready);
+        if (!s_raw) raw_register(s_hwnd, 0);   /* to the window itself, then (WM_INPUT below) */
+    }
     mouse_apply(s_hwnd);
 }
 
@@ -83,27 +146,9 @@ int rsx_host_mouse_message(void* hwnd_, unsigned msg, uintptr_t wp, intptr_t lp,
 {
     HWND hwnd = (HWND)hwnd_;
     switch (msg) {
-    case WM_INPUT: {
-        RAWINPUT ri;
-        UINT size = sizeof ri;
-        if ((s_held || s_want) &&
-            GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
-            ri.header.dwType == RIM_TYPEMOUSE) {
-            if (!s_held) {   /* the click that brought the window in front let go, wherever the pointer is */
-                if (ri.data.mouse.usButtonFlags &
-                    (RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_UP))
-                    mouse_apply(hwnd);
-                if (!s_held) return 0;
-            }
-            if (!(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
-                InterlockedExchangeAdd(&s_dx, ri.data.mouse.lLastX);
-                InterlockedExchangeAdd(&s_dy, ri.data.mouse.lLastY);
-            }
-            if (ri.data.mouse.usButtonFlags & RI_MOUSE_WHEEL)
-                InterlockedExchangeAdd(&s_wheel, (SHORT)ri.data.mouse.usButtonData);
-        }
+    case WM_INPUT:
+        if (raw_input((HRAWINPUT)lp)) mouse_apply(hwnd);
         return 0;   /* DefWindowProc still has its cleanup to do */
-    }
     case WM_SETCURSOR:
         if ((s_held || s_hide) && LOWORD(lp) == HTCLIENT) {
             SetCursor(NULL);

@@ -12,7 +12,7 @@ void func_0033F478_lifted(ppu_context* ctx);       /* the prompts' state, once p
 void func_007003D4(ppu_context* ctx);              /* (values, name, f1) */
 
 enum : uint32_t { VALUES = 0x103D0D0C, NAME = 0x10030F50, NUMBERS = 0x10030E7C };      /* the values' owner, "Value: Animated Controller", the table */
-static const float DASH = 15, DODGE = 16, SIDEWAYS = 29.3f, UPDOWN = 29.4f, TURN = 29.5f, LINE_UP = 29.6f, LOOK = 29.7f, NOTHING = 99;
+static const float DASH = 15, DODGE = 16, SIDEWAYS = 29.3f, UPDOWN = 29.4f, TURN = 29.5f, LINE_UP = 29.6f, LOOK = 29.7f;
 
 void func_0033F478(ppu_context* ctx)
 {
@@ -22,10 +22,12 @@ void func_0033F478(ppu_context* ctx)
         static const struct { uint8_t kind; float v; } own[] = {
             { 0x02, DASH }, { 0x0F, DASH }, { 0x34, DASH }, { 0x2B, DODGE }, { 0x14, TURN }, { 0x32, LINE_UP }, { 0x2F, LOOK }, { 0x30, LOOK },
             { 0x03, SIDEWAYS }, { 0x13, SIDEWAYS }, { 0x04, UPDOWN }, { 0x23, UPDOWN }, { 0x24, UPDOWN },
-            { 0x05, 28.3f }, { 0x06, 28 }, { 0x07, 28.1f },                 /* down, left, right: the game has these for the stick too */
-            { 0x2C, NOTHING } };                                            /* "the sticks don't move the dragon": here they do */
+            { 0x05, 28.3f }, { 0x06, 28 }, { 0x07, 28.1f } };               /* down, left, right: the game has these for the stick too */
         for (const auto& e : own) g_wf(NUMBERS + 4 * e.kind, e.v);
     }
+    /* Kind 0x2C, "the sticks don't move the dragon": here they do. With no priority (+0xE + kind) no request for it is taken.
+     * Its number has to stay the game's own: the layout clears it in steps, and no other prompt comes up before that. */
+    const uint32_t state = (uint32_t)ctx->gpr[3]; vm_base[state + 0xE + 0x2C] = 0; if (g_r32(state + 4) == 0x2C) g_w32(state + 4, 0);
     func_0033F478_lifted(ctx);
 #ifdef LAIR_DEV
     if (const float test = g_rf(NUMBERS); test != 0) {                      /* scripts/play.py pokef 10030E7C <number>: this prompt, whatever happens */

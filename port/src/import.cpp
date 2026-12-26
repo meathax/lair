@@ -187,6 +187,13 @@ static bool image_key(ImportDisc* d)
     return false;
 }
 
+/* An encrypted image keeps its folders and PARAM.SFO open; the program file is the first thing that is not. */
+static bool program_open(const ImportDisc& d, const ImportFile& boot)
+{
+    uint8_t b[SECTOR] = {}; Image im(d);
+    return im.ok && im.read(boot.at[0].first, b, (size_t)std::min<uint64_t>(boot.at[0].second, SECTOR)) && (!memcmp(b, "SCE\0", 4) || !memcmp(b, "\x7F" "ELF", 4));
+}
+
 bool import_open(const fs::path& source, ImportDisc* d, std::string* why)
 {
     static const char* const locked = "This image is still encrypted. Put its key file (.dkey) beside it under the same name, or choose a decrypted image.";
@@ -223,10 +230,24 @@ bool import_open(const fs::path& source, ImportDisc* d, std::string* why)
     }
     b = find(*d, BOOT); big = find(*d, BIG);
     if (!b || !b->size || !big || !big->size) { *why = "The game's files are not complete."; return false; }
+    if (d->image && !program_open(*d, *b)) {
+        if (!d->key.empty()) { *why = "The key file beside this image does not open it."; return false; }
+        d->files.clear(); if (d->plain.empty() || !image_key(d) || !list_image(d, why)) { *why = locked; return false; }
+        b = find(*d, BOOT);
+        if (!b || !b->size || !program_open(*d, *b)) { *why = "The key file beside this image does not open it."; return false; }
+    }
     if (!d->image && !lair_archive_valid(big->from.c_str())) { *why = "The game's shipRes.dat is incomplete or damaged."; return false; }
     d->files.erase(std::remove_if(d->files.begin(), d->files.end(), [](const ImportFile& f) { return _wcsnicmp(f.path.c_str(), L"PS3_GAME/", 9) && _wcsicmp(f.path.c_str(), L"PS3_DISC.SFB"); }), d->files.end());   /* (not the console's system update) */
     for (const auto& f : d->files) d->total += f.size;
     return true;
+}
+
+/* All files of USRDIR but the program, whose size depends on whether it is still encrypted, add up to this on the disc. */
+bool import_whole(const ImportDisc& d, std::string* why)
+{
+    uint64_t n = 0; for (const auto& f : d.files) if (!_wcsnicmp(f.path.c_str(), L"PS3_GAME/USRDIR/", 16) && _wcsicmp(f.path.c_str(), BOOT)) n += f.size;
+    if (n >= 24414537484ull) return true;
+    *why = "Some of the game's files are missing or cut short. Copy the disc again."; return false;
 }
 
 /* --- the program file --------------------------------------------------------------------------------------------------- */
@@ -335,10 +356,48 @@ static bool copy_out(const Image& im, const ImportFile& f, const fs::path& to, I
 static DWORD CALLBACK on_copy(LARGE_INTEGER, LARGE_INTEGER done, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID user)
 { auto* c = (std::pair<ImportProgress*, uint64_t>*)user; c->first->done = c->second + (uint64_t)done.QuadPart; return c->first->cancel ? PROGRESS_CANCEL : PROGRESS_CONTINUE; }
 
+/* A virus scanner or a backup program may have one of the new files open for a moment, and then Windows refuses to rename
+ * the folder. That must not cost the player the whole copy. */
+static bool move_folder(const fs::path& from, const fs::path& to, const std::atomic<bool>* cancel)
+{
+    for (const ULONGLONG t = GetTickCount64();; Sleep(250)) {
+        if (MoveFileExW(from.c_str(), to.c_str(), 0)) return true;
+        const DWORD e = GetLastError();
+        if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) || GetTickCount64() - t > 15000 || (cancel && *cancel)) return false;
+    }
+}
+
+static bool holds(const fs::path& folder, fs::path p)              /* is p the folder, or inside it? */
+{
+    std::error_code ec; for (p = fs::absolute(p, ec);; p = p.parent_path()) { if (fs::equivalent(p, folder, ec)) return true; if (p == p.parent_path()) return false; }
+}
+
+/* A staging folder keeps this file, open, for as long as it is being filled. One that can be opened was left by a copy
+ * that was ended from outside: that folder goes. It goes last, so that a removal cut short is taken up again. Any other
+ * folder of that name stays, and so does the one the player has chosen to import from: *left names what takes up space. */
+static const wchar_t FILLING[] = L"unfinished";
+static void remove_leftovers(const fs::path& data, const ImportDisc& d, std::string* left)
+{
+    std::error_code ec; std::vector<fs::path> found;
+    for (fs::directory_iterator i(data, ec), end; !ec && i != end; i.increment(ec)) {
+        const std::wstring n = i->path().filename().wstring();
+        if ((!_wcsnicmp(n.c_str(), L"disc.part", 9) || !_wcsnicmp(n.c_str(), L"disc.previous", 13)) && !holds(i->path(), d.source)) found.push_back(i->path());
+    }
+    for (const auto& p : found) {
+        const fs::path mark = p / FILLING; const HANDLE h = CreateFileW(mark.c_str(), DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            std::error_code e; for (fs::directory_iterator i(p, e), end; !e && i != end; i.increment(e)) if (std::error_code not_now; i->path().filename() != FILLING) fs::remove_all(i->path(), not_now);
+            CloseHandle(h); fs::remove_all(p, e);
+        }
+        if (fs::exists(p, ec)) *left += (left->empty() ? "data\\" : ", data\\") + p.filename().string();
+    }
+}
+
 bool import_files(const fs::path& data, const ImportDisc& d, ImportProgress* p, std::string* why)
 {
     std::error_code ec; const fs::path disc = data / L"disc"; p->total = d.total; p->done = 0;
     if (d.files.empty()) { *why = "There are no game files to install."; return false; }
+    std::string left; remove_leftovers(data, d, &left);
     /* An existing staging directory can be the user's source. Only clean up
      * a directory that this invocation actually created. */
     fs::path part = data / L"disc.part", previous = data / L"disc.previous";
@@ -347,11 +406,15 @@ bool import_files(const fs::path& data, const ImportDisc& d, ImportProgress* p, 
         previous = data / (L"disc.previous." + std::to_wstring(i));
     }
     if (ec || !fs::create_directories(part, ec)) { *why = "Could not write to the folder of the game. Move Lair to a folder of your own and try again."; return false; }
+    auto filling = std::make_unique<File>(part / FILLING, true);
     bool links = !d.image;                                 /* files on the same drive need no second copy */
     if (links) { const fs::path probe = part / L"probe"; links = CreateHardLinkW(probe.c_str(), d.files[0].from.c_str(), NULL) != 0; DeleteFileW(probe.c_str()); }
-    if (!links) {
-        ULARGE_INTEGER room; if (GetDiskFreeSpaceExW(data.c_str(), &room, NULL, NULL) && room.QuadPart < d.total + (1ull << 30)) {
-            char t[160]; snprintf(t, sizeof t, "The game needs %.0f GB of free space on this drive; there are %.1f GB.", (double)(d.total + (1ull << 30)) / 1e9 + .5, (double)room.QuadPart / 1e9); *why = t; fs::remove_all(part, ec); return false; }
+    {
+        const uint64_t want = (links ? 0 : d.total) + (1ull << 30);        /* the game writes copies of what it loads */
+        ULARGE_INTEGER room; if (GetDiskFreeSpaceExW(data.c_str(), &room, NULL, NULL) && room.QuadPart < want) {
+            char t[160]; snprintf(t, sizeof t, "The game needs %.0f GB of free space on this drive; there are %.1f GB.", (double)want / 1e9 + .5, (double)room.QuadPart / 1e9); *why = t;
+            if (!left.empty()) *why += " Left from an earlier try, delete it to free space: " + left + ".";
+            filling.reset(); fs::remove_all(part, ec); return false; }
     }
     bool ok = true; std::unique_ptr<Image> im; if (d.image) { im = std::make_unique<Image>(d); if (!im->ok) { *why = "The image could not be opened."; ok = false; } }
     for (size_t i = 0; ok && i < d.files.size(); i++) {
@@ -367,15 +430,16 @@ bool import_files(const fs::path& data, const ImportDisc& d, ImportProgress* p, 
     }
     if (ok && !disc_ready(part)) { ok = false; *why = "The copied PARAM.SFO or shipRes.dat is incomplete or damaged."; }
     if (ok && p->cancel) { ok = false; why->clear(); }
+    filling.reset(); if (ok) DeleteFileW((part / FILLING).c_str());        /* (an open file would keep the folder from being renamed) */
     if (ok) {
         /* Keep the old installation until the complete replacement is in place. */
         const bool replacing = fs::exists(disc, ec);
-        if (ec || (replacing && !MoveFileExW(disc.c_str(), previous.c_str(), 0))) ok = false;
-        else if (!MoveFileExW(part.c_str(), disc.c_str(), 0)) {
-            if (replacing) MoveFileExW(previous.c_str(), disc.c_str(), 0);
+        if (ec || (replacing && !move_folder(disc, previous, &p->cancel))) ok = false;
+        else if (!move_folder(part, disc, &p->cancel)) {
+            if (replacing) move_folder(previous, disc, nullptr);
             ok = false;
         } else if (replacing) fs::remove_all(previous, ec);
-        if (!ok) *why = "Could not finish the game's folder. Close other programs that use it and try again.";
+        if (!ok) *why = p->cancel ? "" : "Could not finish the game's folder. Close other programs that use it and try again.";
     }
     if (!ok) fs::remove_all(part, ec);
     return ok;

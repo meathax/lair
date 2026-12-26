@@ -37,6 +37,7 @@ void lair_settings_load(void);
 void lair_settings_save(void);
 void lair_setting_put(int id, int value);     /* clamps, applies and saves */
 void lair_settings_startup(void);             /* before the renderer starts: tells it what the file says */
+void lair_settings_follow_screen(void);       /* once per shown frame: "Match the Screen" after a move to another one */
 void lair_buttons_default(void);
 
 int  lair_fps_limit(void);                    /* frames a second the game may draw; 0 = no limit, 30 = the console's pace */

@@ -592,15 +592,35 @@ static void cellFsRead(ppu_context* ctx)
         return;
     }
     uint64_t raw_nbytes = ctx->gpr[5];
-    long fpos_before = ftell(f);
+    const int64_t pos64 = FS_TELL64(f);   /* ftell is 32-bit on Windows */
+    const long fpos_before = (long)pos64;
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     fs_prefault(buf, nbytes);
     fs_set_dir(fd, f, 1);
     vm_note_write(buf, (size_t)nbytes);   /* kernel write into guest memory */
     const double t_rd = fs_read_time_start();
-    const int64_t pos64 = ps3_fs_read_hook ? FS_TELL64(f) : 0;   /* ftell is 32-bit on Windows */
+    clearerr(f);    /* ferror() is sticky */
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
     vm_note_write_check(n < (size_t)nbytes && ferror(f) && errno == EFAULT, "cellFsRead");
+    if (n < (size_t)nbytes && ferror(f)) {
+        /* The renderer may have write-protected a page of the buffer again since
+         * the prefault, and a disk can hiccup: once more from the same place. */
+        clearerr(f);
+        if (pos64 >= 0) FS_SEEK64(f, pos64, SEEK_SET);
+        fs_prefault(buf, nbytes);
+        n = fread(vm_base + buf, 1, (size_t)nbytes, f);
+        if (n < (size_t)nbytes && ferror(f)) {
+            /* An error, not the end of the file: the title must not take the
+             * short count for one and use a half-filled buffer. */
+            fprintf(stderr, "[fs] read error fd=%d nbytes=%llu got=%zu errno=%d\n",
+                    fd, (unsigned long long)nbytes, n, errno);
+            clearerr(f);
+            if (pos64 >= 0) FS_SEEK64(f, pos64, SEEK_SET);
+            if (nread_ptr) vm_write64(nread_ptr, 0);
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
+            return;
+        }
+    }
     if (ps3_fs_read_hook && fd >= 0 && fd < FS_MAX && g_fd_path[fd][0] && pos64 >= 0) {
         const size_t n2 = ps3_fs_read_hook(g_fd_path[fd], (uint64_t)pos64, vm_base + buf, (size_t)nbytes, n);
         if (n2 != n) { FS_SEEK64(f, pos64 + (int64_t)n2, SEEK_SET); n = n2; }
@@ -675,10 +695,14 @@ static void cellFsWrite(ppu_context* ctx)
     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
     fs_set_dir(fd, f, 2);
     clearerr(f);    /* ferror() is sticky: an old failure would look like this write's */
+    const int64_t pos64 = FS_TELL64(f);
     size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, f);
     /* Flush here: a small write only reaches the kernel at the flush, so an
      * unflushed one always looks like it worked. */
     const int write_failed = ps3_fs_write_failed(n, nbytes, fflush(f) != 0 || ferror(f));
+    /* The title repeats a failed write where it stands: take back the part that
+     * got through (a full disk), or the repeat lands behind it. */
+    if (write_failed) { clearerr(f); if (pos64 >= 0) FS_SEEK64(f, pos64, SEEK_SET); }
     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
     if (ps3_env_once("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
@@ -1123,13 +1147,24 @@ static void cellFsAllocateFileAreaWithoutZeroFill(ppu_context* ctx)
 
 /* Free space for (path, u32* block_size, u64* free_block_count). Unregistered,
  * the call took the unresolved-NID path: CELL_OK with both out-params left as
- * unwritten, so a title sizing a cache read whatever was there. Report a
- * 4 KiB block and 32 GiB free: enough for any cache, and the same on every host. */
+ * unwritten, so a title sizing a cache read whatever was there. Report the real
+ * space in 4 KiB blocks: a title that clears old cache files when the drive runs
+ * low needs it. 32 GiB when the host cannot say, as 0 would start that clearing.
+ * PS3_FS_FREE_MB=<n> pretends, to test it. */
 static void cellFsGetFreeSize(ppu_context* ctx)
 {
     uint32_t bs = (uint32_t)ctx->gpr[4], fb = (uint32_t)ctx->gpr[5];
+    uint64_t bytes = 32ULL << 30;
+#ifdef _WIN32
+    char gpath[1024], hpath[2048];
+    guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    host_path(hpath, sizeof hpath, gpath);
+    ULARGE_INTEGER avail;
+    if (GetDiskFreeSpaceExA(hpath, &avail, nullptr, nullptr)) bytes = avail.QuadPart;
+#endif
+    if (const char* e = ps3_env_once("PS3_FS_FREE_MB")) bytes = strtoull(e, nullptr, 0) << 20;
     if (bs) vm_write32(bs, 4096);
-    if (fb) vm_write64(fb, (32ULL << 30) / 4096);
+    if (fb) vm_write64(fb, bytes / 4096);
     ctx->gpr[3] = CELL_OK;
 }
 static void cellFsChmod(ppu_context* ctx) { ctx->gpr[3] = CELL_OK; }   /* host ignores PS3 mode bits */

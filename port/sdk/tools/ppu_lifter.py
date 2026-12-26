@@ -3514,6 +3514,21 @@ class PPULifter:
                 ea, n = ("0" if str(ra) == "0" else f"ctx->gpr[{ra}]"), str(nb)
             else:
                 ea, n = _xea(ra, _reg_idx(ops[2])), "(ctx->xer & 0x7Fu)"
+            if mn.endswith("i"):
+                # Every register by its number: the passes that keep registers in locals
+                # look for exactly that, and a loop over ctx->gpr[r] is invisible to them.
+                parts = []
+                for o in range(0, nb, 4):
+                    r, left = f"ctx->gpr[{(int(rt) + o // 4) & 31}]", min(4, nb - o)
+                    at = [f"ea + {o + k}" for k in range(left)]
+                    if mn == "lswi":
+                        parts.append(f"{r} = vm_read32(ea + {o});" if left == 4 else
+                                     f"{r} = " + " | ".join(f"((uint64_t)vm_read8({x}) << {24 - 8 * k})" for k, x in enumerate(at)) + ";")
+                    elif left == 4:
+                        parts.append(f"vm_write32(ea + {o}, (uint32_t){r});")
+                    else:
+                        parts += [f"vm_write8({x}, (uint8_t)({r} >> {24 - 8 * k}));" for k, x in enumerate(at)]
+                return f"{{ uint64_t ea = {ea}; {' '.join(parts)} }}"
             if mn.startswith("l"):
                 body = ("for (uint32_t i = 0; i < n; i++) { uint32_t r = (rt + i / 4) & 31, k = i & 3; "
                         "if (!k) ctx->gpr[r] = 0; "

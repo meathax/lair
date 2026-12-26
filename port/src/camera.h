@@ -9,3 +9,6 @@ bool lair_camera_steers(void);
 bool lair_camera_view(float at[3], float ahead[3]);  /* the view of the last frame, while it is ours */
 uint32_t lair_flight_controller(void);             /* the player's, 0 when not in flight */
 void lair_flight_seen(uint32_t controller);        /* flight.cpp: the player's flight controller steered this frame */
+/* input.cpp: what the player (or the mouse, or the lock-on steering) wants, before any easing or limit changes the numbers. */
+struct LairStick { bool turn, pitch; float dive; };        /* is the axis in use; how hard the player pushes the nose down, 0..1 */
+extern LairStick lair_stick;

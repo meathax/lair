@@ -14,8 +14,11 @@
 #include <windows.h>
 #include <timeapi.h>
 #include <filesystem>
+#include <io.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <functional>
+#include <set>
 #include <string>
 #include <vector>
 #pragma comment(lib, "winmm.lib")
@@ -52,24 +55,26 @@ static LONG WINAPI vm_commit_fault(EXCEPTION_POINTERS* ep)
 }
 
 /* Intel hybrid CPUs: keep the game on the fast cores. The console's threads hand work to each other in microseconds;
- * one of them on a slow core holds up all the rest. LAIR_PCORES=0 leaves Windows to choose. */
+ * one of them on a slow core holds up all the rest. It is the threads' default, not a limit: a thread that builds shaders
+ * may choose every core (SetThreadSelectedCpuSets). With fewer than six fast cores the game needs the slow ones as well.
+ * LAIR_PCORES=0 leaves Windows to choose, 1 keeps to the fast cores however few they are. */
 static void use_fast_cores(void)
 {
-    const char* e = getenv("LAIR_PCORES"); if (e && *e == '0') return;
+    const char* e = getenv("LAIR_PCORES"); const bool force = e && *e == '1'; if (e && *e == '0') return;
     ULONG len = 0; GetSystemCpuSetInformation(NULL, 0, &len, GetCurrentProcess(), 0);
     std::vector<unsigned char> buf(len);
     if (!len || !GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf.data(), len, &len, GetCurrentProcess(), 0)) return;
-    int lo = 255, hi = -1, n = 0; DWORD_PTR mask = 0, pm = 0, sm = 0;
+    int lo = 255, hi = -1; std::vector<ULONG> fast; std::set<int> cores;          /* (a core with hyper-threading counts twice in `fast`) */
     for (int pass = 0; pass < 2; pass++)
         for (ULONG o = 0; o < len;) {
             const SYSTEM_CPU_SET_INFORMATION* s = (const SYSTEM_CPU_SET_INFORMATION*)(buf.data() + o); o += s->Size;
             if (s->Type != CpuSetInformation || s->CpuSet.Group) continue;
             const int c = s->CpuSet.EfficiencyClass;
             if (!pass) { if (c < lo) lo = c; if (c > hi) hi = c; }
-            else if (c == hi) { mask |= (DWORD_PTR)1 << s->CpuSet.LogicalProcessorIndex; n++; }
+            else if (c == hi) { fast.push_back(s->CpuSet.Id); cores.insert(s->CpuSet.CoreIndex); }
         }
-    if (hi <= lo || n < 8 || !GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) || !(mask & pm)) return;
-    if (SetProcessAffinityMask(GetCurrentProcess(), mask & pm)) fprintf(stderr, "[lair] hybrid CPU: using its %d fast threads\n", n);
+    if (hi <= lo || (!force && (fast.size() < 8 || cores.size() < 6))) return;
+    if (SetProcessDefaultCpuSets(GetCurrentProcess(), fast.data(), (ULONG)fast.size())) fprintf(stderr, "[lair] hybrid CPU: using its %d fast threads\n", (int)fast.size());
 }
 
 /* What this title needs from the runtime. Anything already set (Lair.ini, environment) wins. */
@@ -105,6 +110,10 @@ static void title_defaults(void)
     /* A jump to itself in the command buffer is a hole an SPU job is about to fill: the RSX waits as long as it takes. */
     lair_default_env("GCM_PARK_GRACE_MS", "20000");
     lair_default_env("GCM_TITLE_RING_RECYCLE", "0");
+    /* New commands wake the RSX reader at once instead of at its next look, up to 1 ms later. */
+    lair_default_env("PS3RECOMP_GCM_PPU_PUT_KICK", "1");
+    /* The record of command blocks written by SPUs serves only to find the way back after a broken command buffer. */
+    lair_default_env("GCM_SPU_BLOCKS", "0");
     lair_default_env("GCM_WAITFLIP_RESET", "1");   // the 3D state starts every frame from the console's defaults
     /* A frame is little work for the GPU, but behind a program that keeps it busy each piece would wait its turn. */
     lair_default_env("RSX_QUEUE_PRIORITY", "high");
@@ -124,6 +133,42 @@ static int fail(const char* msg)
     return 1;
 }
 
+/* One game per data folder: a second one would write over the first one's save. A second start brings the window of the
+ * running game to the front, or waits for a game that is still closing. True: this one goes on. */
+static bool only_one(const fs::path& data)
+{
+    std::wstring key = data.wstring(); CharLowerW(key.data());
+    const HANDLE m = CreateMutexW(NULL, FALSE, (L"Local\\Lair-" + std::to_wstring(std::hash<std::wstring>()(key))).c_str());      /* kept until the end */
+    for (int i = 0; m && WaitForSingleObject(m, 100) == WAIT_TIMEOUT; i++) {
+        HWND w = NULL;
+        EnumWindows([](HWND h, LPARAM out) -> BOOL {
+            wchar_t c[64] = L"", mine[1024] = L"", its[1024] = L""; DWORD id = 0, n = 1024; GetClassNameW(h, c, 64);
+            if (!IsWindowVisible(h) || (wcscmp(c, L"ps3recomp_d3d12_engine") && wcscmp(c, L"LairLauncher"))) return TRUE;
+            GetWindowThreadProcessId(h, &id); GetModuleFileNameW(NULL, mine, 1024);
+            const HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id); const bool same = p && QueryFullProcessImageNameW(p, 0, its, &n) && !_wcsicmp(mine, its); if (p) CloseHandle(p);
+            if (same) *(HWND*)out = h;
+            return !same;
+        }, (LPARAM)&w);
+        if (w) {
+            if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+            SetForegroundWindow(w);
+            /* A game that was quit from its menu keeps its window for the 3 s ps3_host_quit gives it. The launcher closes at once. */
+            wchar_t c[64] = L""; GetClassNameW(w, c, 64);
+            return wcscmp(c, L"LairLauncher") && WaitForSingleObject(m, 5000) != WAIT_TIMEOUT;
+        }
+        if (i == 150) { fail("Lair is already running."); return false; }
+    }
+    return true;
+}
+
+/* A program without a console has nowhere to print to: what it says goes to a file in the data folder. */
+static void log_to(const fs::path& file)
+{
+    const bool heard = _get_osfhandle(_fileno(stderr)) >= 0;       /* there is a console, or the output is redirected */
+    if (heard || !_wfreopen(file.c_str(), L"w", stderr)) return;
+    FILE* const out = _wfreopen(L"NUL", L"w", stdout); if (out) _dup2(_fileno(stderr), _fileno(out));
+}
+
 static void guest_caller(uint32_t opd, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h)
 { ppu_guest_call(opd, a, b, c, d, e, f, g, h); }
 
@@ -137,14 +182,20 @@ int main(int argc, char** argv)
 
     std::string elf = argc > 1 ? argv[1] : "";
     if (elf.empty()) {
+        /* Windows N comes without it, and the films are decoded with it. */
+        if (!LoadLibraryW(L"mfplat.dll") || !LoadLibraryW(L"mfreadwrite.dll"))
+            return fail("Windows is missing its Media Feature Pack, which the game's films need. Add it in Settings, System, Optional features, and start Lair again.");
         const fs::path d = exe_dir() / "data";
+        if (!only_one(d)) return 0;
         if (!lair_launcher(d)) return 0;               /* the first start: the game comes from the player's disc */
         std::error_code ec; fs::create_directories(d / "save", ec); fs::create_directories(d / "cache", ec);
+        log_to(d / "lair.log");
         elf = (d / "EBOOT.elf").string();
         lair_default_env("PS3_VFS_ROOT", (d / "disc").string().c_str());
         lair_default_env("PS3_GAMEDATA_ROOT", (d / "save").string().c_str());
         lair_default_env("PS3_HDD1_ROOT", (d / "cache").string().c_str());
         lair_default_env("PS3RECOMP_DXBC_CACHE", (d / "shaders").string().c_str());      /* what the renderer has compiled, for the next start */
+        lair_default_env("PS3RECOMP_GUEST_LIST", "0");      /* a developer's list, read at every start and used by nothing here */
         SetCurrentDirectoryW(d.c_str());
     }
     title_defaults();

@@ -27,7 +27,8 @@ struct ImportDisc {
 struct ImportProgress { std::atomic<uint64_t> done{0}, total{0}; std::atomic<bool> cancel{false}; };
 
 bool import_ready(const std::filesystem::path& data);                                        /* is the game there? */
-bool import_open(const std::filesystem::path& source, ImportDisc* disc, std::string* why);    /* is this the right disc, and whole? */
+bool import_open(const std::filesystem::path& source, ImportDisc* disc, std::string* why);    /* is this the right disc? */
+bool import_whole(const ImportDisc& disc, std::string* why);                                  /* and are all its files there? */
 
 /* data\EBOOT.elf: the disc's program file is encrypted. Taken from beside the image if the player has opened it before,
  * or opened by RPCS3 (`helper`: rpcs3.exe or an EBOOT.elf the player chose; or found by itself). *ask: neither was found. */

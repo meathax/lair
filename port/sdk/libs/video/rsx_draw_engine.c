@@ -54,12 +54,16 @@ extern u32 ppu_vm_size;
 /* ------------------------------------------------------------------------- */
 
 #ifndef ENG_MAX_SURFACES   /* the eviction test sets both to 64 */
-#define ENG_MAX_SURFACES   256   /* Lair renders its water into every mip level of several textures */
+/* Lair keeps a small picture of each distant object, up to 1000 of them, in a
+ * target of its own and draws most only once, beside the mip levels of its
+ * water: an evicted one is gone until the game draws it again. */
+#define ENG_MAX_SURFACES   2048
 #define ENG_MAX_ZDEPTHS    128
 #endif
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
 #define ENG_MAX_VTEXTURES  64
-#define ENG_MAX_PIPELINES  8192
+/* Entries are never given up: enough for a whole campaign in one sitting. */
+#define ENG_MAX_PIPELINES  16384
 /* Open-addressed indexes over the texture and pipeline caches (entry + 1, 0
  * empty), at most half full. */
 #if RSX_DRAW_ENGINE_TEXTURE_CACHE <= 2048
@@ -67,8 +71,9 @@ extern u32 ppu_vm_size;
 #else
 #define ENG_TEX_INDEX      32768u
 #endif
-#define ENG_PIPE_INDEX     16384u
+#define ENG_PIPE_INDEX     32768u
 _Static_assert(ENG_TEX_INDEX >= 2u * RSX_DRAW_ENGINE_TEXTURE_CACHE, "the texture index is at most half full");
+_Static_assert(ENG_PIPE_INDEX >= 2u * ENG_MAX_PIPELINES, "the pipeline index is at most half full");
 #define ENG_MAX_BATCHES    256
 #define ENG_VERT_STRIDE    (RSX_DSP_NUM_VERTEX_ATTR * 16u)
 #define ENG_INVALID        0xFFFFFFFFu
@@ -134,6 +139,7 @@ _Static_assert(ENG_TEX_INDEX >= 2u * RSX_DRAW_ENGINE_TEXTURE_CACHE, "the texture
 
 /* ---- module state -------------------------------------------------------- */
 
+#define ENG_MEM_SPOTS 8u
 typedef struct {
     u32 location, offset;
     u32 w, h;
@@ -147,6 +153,11 @@ typedef struct {
     u8 shadow;              /* made for a shadow pass (eng_sf_shadow_pass)  */
     u8 mixed;               /* seen with both classes: a scene target for good */
     u64 writes;             /* s_target_writes when it was last drawn into, cleared or made */
+    /* eng_surface_reused: samples of the guest memory under it in the frame it
+     * was last drawn into, that frame + 1 (0: none taken), the bytes they are
+     * spread over, and whether the memory has been written since. */
+    u32 mem[ENG_MEM_SPOTS], mem_frame, mem_bytes;
+    u8 reused;
     u8 aa2;                 /* last used whole with two samples side by side (eng_aa_rows) */
 } eng_surface;
 static u64 s_target_writes;
@@ -568,8 +579,27 @@ static const rsx_be_render_state* eng_draw_render_state(u32* id)
     return &last.rs;
 }
 
-u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash)
+/* A copy of the state with every field that has no effect set to 0: the compare
+ * function of a test that is off, blend factors without blending. Titles leave
+ * old values in those registers, and each made another pipeline of the same
+ * shaders and the same host state. For what names a pipeline only: a draw
+ * reads its own state as decoded (draw_class wants the raw depth_write). */
+static rsx_be_render_state eng_live_state(const rsx_be_render_state* rs)
 {
+    rsx_be_render_state k = *rs;
+    if (!k.alpha_test_enable) k.alpha_func = 0;
+    if (!k.blend_enable && !k.blend_mrt) k.sf_rgb = k.df_rgb = k.sf_a = k.df_a = k.eq_rgb = k.eq_a = 0;
+    if (!k.depth_test) k.depth_func = k.depth_write = 0;
+    if (!k.cull_enable) k.cull_face = 0;
+    if (!k.stencil_enable)
+        k.stencil_two_sided = k.s_func = k.s_func_mask = k.s_write_mask = k.s_fail = k.s_zfail = k.s_zpass = 0;
+    if (!k.stencil_two_sided) k.bs_func = k.bs_fail = k.bs_zfail = k.bs_zpass = 0;
+    return k;
+}
+
+u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* state, u64 hash)
+{
+    const rsx_be_render_state live = eng_live_state(state), *const rs = &live;
 #define ENG_HASH_FIELD(name) hash = eng_fnv1a(&rs->name, sizeof(rs->name), hash)
     /* The alpha REFERENCE is deliberately absent: it lives in the fragment
      * constant block, so a title animating a fade must not compile a new
@@ -825,6 +855,91 @@ static const void* eng_surface_seed(u32 location, u32 offset, u32 w, u32 h,
     return g.tex_staging;
 }
 
+/* The surfaces by address: chains of table slots (+ 1, 0 the end), one a hash,
+ * in the order the slots were given to their address -- the first one there is
+ * the one a lookup finds (the pitch-64 dummy, eng_surface_get). */
+#define ENG_SURF_HASH 4096u   /* power of two */
+static u32 s_surf_head[ENG_SURF_HASH], s_surf_next[ENG_MAX_SURFACES];
+
+static u32* eng_surf_chain(u32 location, u32 offset)
+{
+    const u64 h = ((u64)offset << 1 | (location & 1u)) * 0x9E3779B97F4A7C15ull;
+    return &s_surf_head[(u32)(h >> 32) & (ENG_SURF_HASH - 1u)];
+}
+static u32 eng_surf_scan(u32 v, u32 location, u32 offset)
+{
+    while (v && (g.surfaces[v - 1u].location != location || g.surfaces[v - 1u].offset != offset)) v = s_surf_next[v - 1u];
+    return v ? v - 1u : ENG_INVALID;
+}
+/* The first slot at an address, and the next one at the same after `slot`. */
+static u32 eng_surf_find(u32 location, u32 offset) { return eng_surf_scan(*eng_surf_chain(location, offset), location, offset); }
+static u32 eng_surf_after(u32 slot) { return eng_surf_scan(s_surf_next[slot], g.surfaces[slot].location, g.surfaces[slot].offset); }
+static void eng_surf_unlink(u32 slot)
+{
+    u32* p = eng_surf_chain(g.surfaces[slot].location, g.surfaces[slot].offset);
+    while (*p && *p != slot + 1u) p = &s_surf_next[*p - 1u];
+    if (*p) *p = s_surf_next[slot];
+}
+static void eng_surf_link(u32 slot)
+{
+    u32* p = eng_surf_chain(g.surfaces[slot].location, g.surfaces[slot].offset);
+    while (*p) p = &s_surf_next[*p - 1u];
+    *p = slot + 1u;
+    s_surf_next[slot] = 0;
+}
+
+/* A target lives in the table until its place is needed, but its memory is the
+ * title's: once a level is gone, a texture of the next may lie at the address
+ * of an old target, and what is sampled there is the texture. The draws never
+ * reach guest memory, so bytes that changed there were written by the title,
+ * over the target. Small spots of it are remembered in every frame that draws
+ * into the target, and compared now and then when a later frame samples it.
+ * (Not by age: a title may draw a target once and sample it for minutes.)
+ * RSX_TARGET_REUSE=0: a target at a texture's address is always what is bound. */
+static int eng_surface_mem(const eng_surface* s, u32 bytes, u32 spots[ENG_MEM_SPOTS])
+{
+    const u8* p = bytes >= 256u ? eng_guest_ptr(NULL, s->location, s->offset, bytes) : NULL;
+    if (!p) return 0;
+    for (u32 i = 0; i < ENG_MEM_SPOTS; i++) {   /* closer together at the start, where a smaller texture would be */
+        u64 v[4];
+        memcpy(v, p + ((u64)bytes * i * i / 64u & ~15ull), sizeof v);
+        u64 h = v[0];
+        for (u32 k = 1; k < 4; k++) h = (h ^ h >> 29) * 0x9E3779B97F4A7C15ull + v[k];
+        h *= 0xC2B2AE3D27D4EB4Full;
+        spots[i] = (u32)(h >> 32);
+    }
+    return 1;
+}
+/* The target was drawn into or cleared: its picture is what the address holds. */
+static void eng_surface_wrote(eng_surface* s)
+{
+    s->reused = 0;
+    if (s->mem_frame == g.frames + 1u) return;
+    s->mem_bytes = (s->pitch ? s->pitch : s->w * 4u) * s->h;
+    s->mem_frame = eng_surface_mem(s, s->mem_bytes, s->mem) ? g.frames + 1u : 0u;
+}
+static int eng_surface_reused(eng_surface* s, const rsx_dsp_texture* t)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_TARGET_REUSE"); on = !(e && e[0] == '0'); }
+    if (!on || s->reused) return on;
+    if (!s->mem_frame || g.frames + 1u - s->mem_frame < 2u || ((g.frames + (u32)(s - g.surfaces)) & 15u)) return 0;
+    u32 now[ENG_MEM_SPOTS];
+    if (!eng_surface_mem(s, s->mem_bytes, now)) return 0;
+    /* Most of what this texture covers must be new: a write beside it, in the
+     * rest of a larger target, says nothing. */
+    const u64 span = (u64)(t->pitch ? t->pitch : t->width) * t->height;
+    u32 in = 0, changed = 0;
+    for (u32 i = 0; i < ENG_MEM_SPOTS; i++)
+        if (!i || (u64)s->mem_bytes * i * i / 64u < span) { in++; changed += now[i] != s->mem[i]; }
+    if (changed * 2u <= in) return 0;
+    s->reused = 1;
+    { static u32 logs = 0; if (PS3_LOG_FIRST(logs, 8))
+        fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u: guest memory was written over it, a %ux%u texture (format 0x%02X) is read from there\n",
+                s->location, s->offset, s->w, s->h, t->width, t->height, t->format); }
+    return 1;
+}
+
 /* The surface and zeta tables keep every target a title has rendered to, and
  * nothing used to take an entry out. A title that runs through enough scenes
  * fills both 64-entry tables, and a target created after that got no slot: a
@@ -836,6 +951,7 @@ static const void* eng_surface_seed(u32 location, u32 offset, u32 w, u32 h,
  * held and guest memory never got is gone, as it is for any address the
  * engine never saw. Returns the slot, or ENG_INVALID. */
 #define ENG_EVICT_MIN_AGE 2u
+static unsigned long s_evictions[2];   /* targets given up for a new one, and new ones refused (RSX_DRAW_STATS) */
 static u32 eng_oldest_slot(const char* what, const u32* last_use, size_t stride, u32 n, u32 keep)
 {
     u32 best = ENG_INVALID, best_use = 0;
@@ -844,6 +960,7 @@ static u32 eng_oldest_slot(const char* what, const u32* last_use, size_t stride,
         if (i == keep || g.frames - use < ENG_EVICT_MIN_AGE) continue;
         if (best == ENG_INVALID || use < best_use) { best = i; best_use = use; }
     }
+    s_evictions[best == ENG_INVALID]++;
     static u32 evict_logs = 0, full_logs = 0;
     if (best != ENG_INVALID ? PS3_LOG_FIRST(evict_logs, 4) : PS3_LOG_FIRST(full_logs, 8))
         fprintf(stderr, "[rsx engine] %s table full: %s\n", what,
@@ -998,25 +1115,24 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
 
     u32 slot = ENG_MAX_SURFACES;
     int mixed = 0;
-    for (u32 i = 0; i < g.n_surfaces; i++)
-        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) {
-            eng_surface* s = &g.surfaces[i];
-            if (s->fmt == want_fmt &&
-                ((s->w == want_w && s->h == want_h) ||
-                 (pitch && s->pitch == pitch && s->w >= want_w && s->h >= want_h))) {
-                /* Made for the other class (a shadow-scaled target bound by
-                 * a scene pass, or the reverse): made again once as a scene
-                 * target, which it then stays. */
-                if (!s->mixed && (int)s->shadow != shadow) {
-                    if (slot == ENG_MAX_SURFACES) slot = i;
-                    mixed = 1;
-                    continue;
-                }
-                g.surfaces[i].last_use = g.frames;
-                return i;
+    for (u32 i = eng_surf_find(location, offset); i != ENG_INVALID; i = eng_surf_after(i)) {
+        eng_surface* s = &g.surfaces[i];
+        if (s->fmt == want_fmt &&
+            ((s->w == want_w && s->h == want_h) ||
+             (pitch && s->pitch == pitch && s->w >= want_w && s->h >= want_h))) {
+            /* Made for the other class (a shadow-scaled target bound by
+             * a scene pass, or the reverse): made again once as a scene
+             * target, which it then stays. */
+            if (!s->mixed && (int)s->shadow != shadow) {
+                if (slot == ENG_MAX_SURFACES) slot = i;
+                mixed = 1;
+                continue;
             }
-            if (slot == ENG_MAX_SURFACES) slot = i;   /* the first at this offset */
+            g.surfaces[i].last_use = g.frames;
+            return i;
         }
+        if (slot == ENG_MAX_SURFACES) slot = i;   /* the first at this offset */
+    }
     if (mixed) {
         shadow = 0;
         static u32 logs = 0;
@@ -1103,11 +1219,16 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     s->feedback_pass = 0;
     s->feedback_alpha = 0;
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
-    s->location = location; s->offset = offset;
+    if (slot == g.n_surfaces || s->location != location || s->offset != offset) {
+        if (slot < g.n_surfaces) eng_surf_unlink(slot);
+        s->location = location; s->offset = offset;
+        eng_surf_link(slot);
+    }
     s->w = want_w; s->h = want_h; s->fmt = want_fmt;
     s->handle = handle;
     s->last_use = g.frames;
     s->writes = ++s_target_writes;
+    s->reused = 0; s->mem_frame = 0;
     s->shadow = (u8)(shadow ? 1 : 0);
     s->mixed = (u8)(mixed || (evicted ? 0 : s->mixed));
     if (slot == g.n_surfaces) g.n_surfaces++;
@@ -1208,6 +1329,27 @@ static u32 eng_draw_zdepth(const rsx_dsp_surface* sf)
     last.location = sf->zeta_location; last.offset = sf->zeta_offset;
     last.rt_w = sf->clip_w; last.rt_h = sf->clip_h; last.shadow = shadow;
     return slot;
+}
+
+/* A zeta address no register can name (its location is no DMA context's). */
+#define ENG_ZETA_SHARED 0xFFFFFFFEu
+/* The depth target of a draw that uses no depth: a title draws its water,
+ * bloom and copies with the zeta address left at the colour target's own, and
+ * a depth target the size of the screen was made for each of those. They share
+ * one. A pass whose zeta is a buffer of its own keeps it (the UI over the
+ * scene: another attachment would split the pass), and so does a colour pitch
+ * of 64, the dummy of a depth-only pass. */
+static u32 eng_draw_zdepth_for(const rsx_dsp_surface* sf, const rsx_be_render_state* rs)
+{
+    const u32 sel = sf->color_target == CELL_GCM_SURFACE_TARGET_1 ? 1u : 0u;
+    if (rs->depth_test || rs->depth_write || rs->stencil_enable || rs->depth_bounds_test ||
+        sf->color_target == CELL_GCM_SURFACE_TARGET_NONE || sf->color_pitch[sel] == 64u ||
+        sf->zeta_location != sf->color_location[sel] || sf->zeta_offset != sf->color_offset[sel])
+        return eng_draw_zdepth(sf);
+    rsx_dsp_surface shared = *sf;
+    shared.zeta_location = ENG_ZETA_SHARED;
+    shared.zeta_offset = 0;
+    return eng_draw_zdepth(&shared);
 }
 
 /* A buffer of W x H pixels with two samples a pixel (SURFACE_FORMAT antialias
@@ -1312,10 +1454,9 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h, int shad
     return slot;
 }
 
-/* A depth target read back as a texture, but only once the pass has executed
- * a depth-WRITING draw: a write-enable bit alone does not prove the pass
- * produced a usable depth map, and a clear-only zeta falls through to guest
- * memory instead (rsx_live_draw.c:6016-6018, 6265-6269). */
+/* A depth target read back as a texture, but only once the title has written
+ * depth there, by a draw or a clear: a zeta that was only ever bound holds the
+ * engine's own first clear, and falls through to guest memory instead. */
 /* A depth target is allocated at least as large as the screen
  * (eng_zdepth_get), so a 512x512 shadow map lives in the top-left corner of a
  * 1280x720 texture. A copy for sampling must be the size the title's texture
@@ -2525,9 +2666,10 @@ static void eng_method_watch_init(void)
  *  - TEXTURE: the store, and the decode memo above when the value changes;
  *  - CONST, PROGRAM: the two upload windows (rsx_dispatch_upload_run);
  *  - BATCH: a draw's vertex or index batch;
+ *  - INLINE: vertex data in the packet itself (rsx_dispatch_inline_run);
  *  - CALL: rsx_draw_engine_method, as for a word on its own.
  * RSX_METHOD_RUNS=0 makes every word a CALL. */
-enum { ENG_RUN_STORE = 0, ENG_RUN_TEXTURE, ENG_RUN_CONST, ENG_RUN_PROGRAM, ENG_RUN_BATCH, ENG_RUN_CALL };
+enum { ENG_RUN_STORE = 0, ENG_RUN_TEXTURE, ENG_RUN_CONST, ENG_RUN_PROGRAM, ENG_RUN_BATCH, ENG_RUN_INLINE, ENG_RUN_CALL };
 static u8 s_run_class[0x2000u >> 2];
 
 static void eng_run_class_init(void)
@@ -2546,6 +2688,7 @@ static void eng_run_class_init(void)
         if (m >= 0x1F00u && m < 0x1F80u) c = ENG_RUN_CONST;
         if (m >= 0x0B80u && m < 0x0C00u) c = ENG_RUN_PROGRAM;
         if (m == 0x1814u || m == 0x1824u) c = ENG_RUN_BATCH;
+        if (m == 0x1818u) c = ENG_RUN_INLINE;
         s_run_class[m >> 2] = c;
     }
     /* What rsx_draw_engine_method itself looks at: occlusion queries and
@@ -2793,7 +2936,7 @@ static const eng_unit_masks* eng_unit_masks_get(u32* id);
 static int eng_render_states_kept(void) { return s_rs_set.items != NULL; }
 static u32 eng_render_state_id(const rsx_be_render_state* rs)
 {
-    rsx_be_render_state k = *rs;   /* zeroed before it was decoded: its bytes are its fields */
+    rsx_be_render_state k = eng_live_state(rs);   /* zeroed before it was decoded: its bytes are its fields */
     k.alpha_ref_raw = k.alpha_ref_format = 0;
     return eng_set_id(&s_rs_set, &k);
 }
@@ -3301,13 +3444,26 @@ static int eng_async_on(void)
     return on;
 }
 #if defined(_WIN32)
+/* A game may keep its process to the fast cores by default (SetProcessDefaultCpuSets). A shader build may use every core. */
+void rsx_use_every_core(void)
+{
+    BYTE buf[256 * sizeof(SYSTEM_CPU_SET_INFORMATION)]; ULONG len = 0, ids[256], n = 0;
+    if (!GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, sizeof buf, &len, GetCurrentProcess(), 0)) return;
+    for (ULONG o = 0; o < len && n < 256;) {
+        const SYSTEM_CPU_SET_INFORMATION* s = (const SYSTEM_CPU_SET_INFORMATION*)(buf + o); o += s->Size;
+        if (s->Type == CpuSetInformation) ids[n++] = s->CpuSet.Id;
+    }
+    SetThreadSelectedCpuSets(GetCurrentThread(), ids, n);
+}
 static DWORD WINAPI eng_pipe_worker(LPVOID arg)
 #else
 static void* eng_pipe_worker(void* arg)
 #endif
 {
     (void)arg;
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    rsx_use_every_core();
+#elif defined(__APPLE__)
     pthread_setname_np("rsx pipeline build");
 #elif defined(__linux__)
     pthread_setname_np(pthread_self(), "rsx pipe build");
@@ -3421,10 +3577,10 @@ static u32 eng_pipe_poll(eng_pipeline* p)
 }
 /* Pipelines the frames now being drawn wait for: the back end builds nothing ahead of time meanwhile. */
 int rsx_draw_engine_builds_open(void) { return (int)__atomic_load_n(&s_pj_open, __ATOMIC_RELAXED); }
-/* RSX_ASYNC_HOLD=<n>: a frame that left out n draws or more, for pipelines still being built, is not shown, and the walker
+/* RSX_ASYNC_HOLD=<n>: a frame that left out n draws or more, and a 16th of all its draws, for pipelines still being built, is not shown, and the walker
  * waits for every build asked for (RSX_ASYNC_HOLD_MS a frame at most, default 3000). A scene this machine meets for the
- * first time then starts a moment later, behind the picture before it, instead of piece by piece; a new effect or two in
- * the middle of play still come a few frames late. */
+ * first time then starts a moment later, behind the picture before it, instead of piece by piece; a new effect in the
+ * middle of play, of two draws or of twenty in three thousand, does not stop the picture but comes a few frames late. */
 static int eng_frame_held(void)
 {
     static long n = -1, ms;
@@ -3432,7 +3588,7 @@ static int eng_frame_held(void)
     static double held;      /* seconds this scene has been held back so far: after RSX_ASYNC_HOLD_ALL (12) it is shown as far as it is */
     static double most = -1; if (most < 0) { const char* e = getenv("RSX_ASYNC_HOLD_ALL"); most = e ? atof(e) : 12; }
     const u32 left_out = s_draws_pending; s_draws_pending = 0;
-    if (n <= 0 || left_out < (u32)n) { held = 0; return 0; }
+    if (n <= 0 || left_out < (u32)n || left_out * 16u < s_frame_draws) { held = 0; return 0; }
     if (held >= most) return 0;
     struct timespec t0, t1, dl; timespec_get(&t0, TIME_UTC);
     dl = t0; dl.tv_sec += ms / 1000L; dl.tv_nsec += (ms % 1000L) * 1000000L;
@@ -3948,8 +4104,13 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             return eng_pipe_poll(p);
         }
     }
-    if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
+    if (g.n_pipelines >= ENG_MAX_PIPELINES) {
+        static u32 said = 0;
+        if (!said++) fprintf(stderr, "[rsx engine] pipeline table full (%u): what needs a new pipeline is not drawn from now on\n", g.n_pipelines);
+        return 0;
+    }
 
+    rsx_be_render_state pipe_rs = eng_live_state(rs);
     u32 handle = 0;
     int vi = 1, fi = 1;
     u32 nconst = 0;
@@ -4010,9 +4171,8 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         if (vi > 0 && fi > 0)
             eng_guest_record(key, vp_uc, vp_instrs, fp_uc, fp_size, fp_ctrl, cube_mask, vol_mask, vtex_mask,
                              shadow_mask, shadow_funcs, unnorm_mask, unnorm_whd, texop_mask, texel_ops,
-                             ucp, layout, rt_fmt, rt_count, rs);
+                             ucp, layout, rt_fmt, rt_count, &pipe_rs);
     }
-    rsx_be_render_state pipe_rs = *rs;
     if (vi > 0 && fi > 0 && !fixed && s_pipe_state_filter_fn)
         s_pipe_state_filter_fn(s_pipe_state_filter_user, eng_fp_struct_id(fp_uc, fp_size),
                                fp_uc, fp_size, s_ps_hlsl, &pipe_rs);
@@ -5140,9 +5300,9 @@ static int eng_keeps_alpha(const rsx_be_render_state* rs)
  * for in both tables. */
 static int eng_target_maybe(u32 location, u32 offset)
 {
-    static u64 bits[32];
+    static u64 bits[512];
     static u32 gen;
-#define ENG_TARGET_BIT(l, o) ((u32)((((u64)(o) << 1 | (l)) * 0x9E3779B97F4A7C15ull) >> 53))
+#define ENG_TARGET_BIT(l, o) ((u32)((((u64)(o) << 1 | (l)) * 0x9E3779B97F4A7C15ull) >> 49))
     if (gen != s_targets_gen) {
         gen = s_targets_gen;
         memset(bits, 0, sizeof bits);
@@ -5214,11 +5374,10 @@ static u32 eng_level_chain(const rsx_dsp_texture* t, u32 s0)
             rsx_tex_layout tl;
             rsx_texture_layout_pitched(fmt, w, h, c->pitch, &tl);
             if (!tl.face_bytes) break;
-            u32 i = l ? 0 : s0;
-            for (; i < g.n_surfaces; i++)
-                if (g.surfaces[i].handle && g.surfaces[i].offset == off && g.surfaces[i].location == c->location &&
-                    g.surfaces[i].w == w && g.surfaces[i].h == h && g.surfaces[i].fmt == top->fmt) break;
-            if (i == g.n_surfaces) break;
+            u32 i = l ? eng_surf_find(c->location, off) : s0;
+            for (; i != ENG_INVALID; i = eng_surf_after(i))
+                if (g.surfaces[i].handle && g.surfaces[i].w == w && g.surfaces[i].h == h && g.surfaces[i].fmt == top->fmt) break;
+            if (i == ENG_INVALID) break;
             c->slot[c->n++] = i;
             off += tl.face_bytes;
         }
@@ -5296,17 +5455,22 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         if (maybe && base_fmt == RSX_TEX_FMT_DEPTH24_D8)
             for (u32 i = 0; i < g.n_zdepths && !depth_there; i++)
                 depth_there = g.zdepths[i].handle && g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset;
-        for (u32 i = 0; i < g.n_surfaces && !compressed && maybe && !depth_there; i++) {
-            if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
-                g.surfaces[i].offset != t.offset)
-                continue;
+        int reused = 0;
+        for (u32 i = !compressed && maybe && !depth_there ? eng_surf_find(t.location, t.offset) : ENG_INVALID;
+             i != ENG_INVALID; i = eng_surf_after(i)) {
+            if (!g.surfaces[i].handle) continue;
             plain = 0;
-            g.surfaces[i].last_use = g.frames;
             /* Not one this draw writes: reading a target a pass is writing
              * is undefined on every API, and an MRT set writes more than
              * one of them. */
             int own = 0;
             for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == i) own = 1;
+            /* With the real target there overwritten, the dummy of a depth-only
+             * pass (pitch 64, eng_surface_get) is no picture of the address
+             * either, whether or not this draw has it bound. */
+            if (reused && g.surfaces[i].pitch == 64u) continue;
+            if (!own && eng_surface_reused(&g.surfaces[i], &t)) { reused = 1; continue; }
+            g.surfaces[i].last_use = g.frames;
             if (own) {
                 /* A unit left enabled from an earlier pass that this
                  * program never samples: nothing to copy, and a full copy
@@ -5380,7 +5544,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         /* A non-depth format over a tracked zeta: the title reads its depth
          * buffer's bytes as colour (UE3 decodes D24 from A8R8G8B8 with a dot
          * product). Report each (offset, format) once. */
-        if (!compressed && base_fmt != RSX_TEX_FMT_DEPTH24_D8 && base_fmt != 0x92u) {
+        if (!compressed && !reused && base_fmt != RSX_TEX_FMT_DEPTH24_D8 && base_fmt != 0x92u) {
             for (u32 i = 0; i < g.n_zdepths && maybe; i++)
                 if (g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset) {
                     plain = 0;
@@ -5475,6 +5639,7 @@ static u32 sink_bind_vertex_textures(
  * counts, the enabled vertex attributes (type/size/stride/location/offset),
  * the index array, textures and the outcome. */
 static struct { unsigned long issued, drop_topo, drop_fetch, drop_targets, drop_pipeline, drop_empty;
+                unsigned long drop_small;   /* of drop_pipeline: into a target of 64x64 or less, which a title may draw only once */
                 unsigned long long refs, verts, vbytes; } s_dstat;
 static unsigned s_surf_draws[ENG_MAX_SURFACES];   /* draws per surface since the last present */
 /* GPU-skinned colour draws since the last present (bone indices in attribute
@@ -5504,12 +5669,13 @@ double g_rsx_frame_pso_ms = 0.0;        /* a backend's pipeline states built on 
 static void eng_draw_stats_report(void)
 {
     if (s_dstat_on != 1 || (g.frames % 120u) != 0u) return;
-    fprintf(stderr, "[draw-stats] frame %u: issued %lu, dropped topo=%lu fetch=%lu targets=%lu pipeline=%lu empty=%lu; "
-            "refs %llu, vertices %llu (%llu KB); vcache hit %llu (%llu by the write-watch) miss %llu uncacheable %llu stored %llu (stale %llu), %u entries %zu MB, check mismatches %llu\n",
+    fprintf(stderr, "[draw-stats] frame %u: issued %lu, dropped topo=%lu fetch=%lu targets=%lu pipeline=%lu (%lu into small targets) empty=%lu; "
+            "refs %llu, vertices %llu (%llu KB); vcache hit %llu (%llu by the write-watch) miss %llu uncacheable %llu stored %llu (stale %llu), %u entries %zu MB, check mismatches %llu; "
+            "targets %u colour, %u depth, in all %lu evicted, %lu refused; %u pipelines\n",
             g.frames, s_dstat.issued, s_dstat.drop_topo, s_dstat.drop_fetch, s_dstat.drop_targets,
-            s_dstat.drop_pipeline, s_dstat.drop_empty, s_dstat.refs, s_dstat.verts, s_dstat.vbytes >> 10,
+            s_dstat.drop_pipeline, s_dstat.drop_small, s_dstat.drop_empty, s_dstat.refs, s_dstat.verts, s_dstat.vbytes >> 10,
             s_vcstat.hit, s_vcstat.hit_watch, s_vcstat.miss, s_vcstat.uncacheable, s_vcstat.stored, s_vcstat.stale, s_vc_count, s_vc_bytes >> 20,
-            s_vcstat.check_bad);
+            s_vcstat.check_bad, g.n_surfaces, g.n_zdepths, s_evictions[0], s_evictions[1], g.n_pipelines);
     memset(&s_vcstat, 0, sizeof s_vcstat);
     memset(&s_dstat, 0, sizeof s_dstat);
 }
@@ -5944,7 +6110,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
               fprintf(stderr, "[rsx engine] RSX_SKIP_BLEND: dropped draw #%lu (blend %lX/%lX)\n", nskip, sk_sf, sk_df);
           return; } }
 
-    const u32 zslot = eng_draw_zdepth(&sf);
+    const u32 zslot = eng_draw_zdepth_for(&sf, rs);
 
     /* Textures before any pipeline or target binding: a cache refresh can
      * replace a resource, and the backend is free to submit while doing it. */
@@ -5983,7 +6149,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     }
     const u32 pipeline = eng_pipeline_get(&layout, rs, rs_id, rt_fmt,
                                           n_targets, &pipeline_is_fixed);
-    if (!pipeline) { s_dstat.drop_pipeline++; eng_draw_trace("DROP-pipeline", prim, indexed, n_draw, 0, tex_mask); return; }
+    if (!pipeline) {
+        s_dstat.drop_pipeline++;
+        if (g.surfaces[target].w <= 64u && g.surfaces[target].h <= 64u) s_dstat.drop_small++;
+        eng_draw_trace("DROP-pipeline", prim, indexed, n_draw, 0, tex_mask);
+        return;
+    }
     /* RSX_SURF_DUMP_AT_FP=<hash>: the first time (from RSX_SURF_DUMP_FROM) a
      * draw with that fragment program is about to run, finish the GPU work
      * recorded so far and dump every surface -- what the draw will read. */
@@ -6392,6 +6563,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     s_target_writes++;
     for (u32 i = 0; i < n_targets; i++) {
         g.surfaces[targets[i]].writes = s_target_writes;
+        eng_surface_wrote(&g.surfaces[targets[i]]);
         if (g.surfaces[targets[i]].feedback_alpha && (i || !eng_keeps_alpha(rs))) g.surfaces[targets[i]].feedback_alpha = 0;
     }
     if (vce && vce->buf)
@@ -6552,6 +6724,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
             g.surfaces[targets[i]].feedback_pass = 0;   /* its content was replaced */
             g.surfaces[targets[i]].feedback_alpha = 0;
             g.surfaces[targets[i]].writes = ++s_target_writes;
+            eng_surface_wrote(&g.surfaces[targets[i]]);
         }
     }
     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {
@@ -6603,9 +6776,10 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
         if (mask & RSX_CLEAR_DEPTH) {
             /* A clear invalidates the older published depth image; the next
              * texture consumer resolves the newly written pass exactly once.
-             * A partial clear leaves the rest of the target's depth in place,
-             * so it still counts as written. */
-            if (!partial) g.zdepths[zslot].had_write = 0;
+             * It writes the depth as a draw does: a shadow map cleared and
+             * then drawn into by nothing (every caster out of its range) is
+             * read as the far plane, not as what guest memory holds there. */
+            g.zdepths[zslot].had_write = 1;
             g.zdepths[zslot].snapshot_valid = 0;
             g.zdepths[zslot].packed_valid = 0;
         }
@@ -6620,10 +6794,8 @@ static u32 eng_present_surface(u32 buffer_id)
 {
     if (buffer_id < 8 && g.display_buffers[buffer_id].valid) {
         const eng_display_buffer* d = &g.display_buffers[buffer_id];
-        for (u32 i = 0; i < g.n_surfaces; i++)
-            if (g.surfaces[i].handle && g.surfaces[i].location == d->location &&
-                g.surfaces[i].offset == d->offset)
-                return i;
+        for (u32 i = eng_surf_find(d->location, d->offset); i != ENG_INVALID; i = eng_surf_after(i))
+            if (g.surfaces[i].handle) return i;
     }
     return eng_current_surface();
 }
@@ -6790,7 +6962,7 @@ static void eng_small_rt_writeback(void)
     if (!on || !g.be || !g.be->readback) return;
     static u8 buf[64 * 64 * 8];
     for (u32 i = 0; i < g.n_surfaces; i++) {
-        const eng_surface* sf = &g.surfaces[i];
+        eng_surface* sf = &g.surfaces[i];
         if (!sf->handle || !sf->w || !sf->h || sf->last_use != g.frames || !eng_small_rt_wanted(sf)) continue;
         const int fp16 = sf->fmt == RSX_BE_FMT_R16G16B16A16F; const u32 px = fp16 ? 8u : 4u;
         const u32 pitch = sf->pitch ? sf->pitch : sf->w * px;
@@ -6801,6 +6973,7 @@ static void eng_small_rt_writeback(void)
          * not mind), else -- and for a target's first frames -- the waiting readback. */
         if (!(g.be->readback_async && g.be->readback_async(g.be->user, sf->handle, sf->w, sf->h, buf, sf->w * px)))
             g.be->readback(g.be->user, sf->handle, 0, 0, sf->w, sf->h, buf, sf->w * px);
+        sf->mem_frame = 0;        /* what is written over it here is its own picture */
         for (u32 y = 0; y < sf->h; y++) {
             u8* d = vm_base + ea + y * pitch;
             const u8* q = buf + (size_t)y * sf->w * px;
@@ -7202,6 +7375,7 @@ void rsx_draw_engine_shutdown(void)
     eng_set_free(&s_um_set);
     eng_set_free(&s_rs_set);
     memset(s_pipe_fast, 0, sizeof s_pipe_fast);
+    memset(s_surf_head, 0, sizeof s_surf_head);
     s_tex_old.n = 0;
     s_targets_gen++;
     s_tex_gen++;
@@ -7340,6 +7514,10 @@ void rsx_draw_engine_method_run(u32 method, u32 step, u32 count, const u8* be)
         }
         case ENG_RUN_BATCH:
             rsx_dispatch_method(&g.rsx, idx << 2, v);
+            break;
+        case ENG_RUN_INLINE:
+            if (!inc && rsx_dispatch_inline_run(&g.rsx, count - i, be + i * 4u)) return;
+            rsx_draw_engine_method(idx << 2, v);
             break;
         default:
             rsx_draw_engine_method(idx << 2, v);

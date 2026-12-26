@@ -17,6 +17,8 @@
 static SRWLOCK s_lock = SRWLOCK_INIT;
 static HostPad s_pad;                       /* under s_lock */
 static LONG s_rumble = 0;                   /* low motor in the high half, high motor in the low half */
+struct Pulse { float low, high; uint64_t at, end; };
+static Pulse s_pulse[4];                    /* under s_lock */
 
 struct Raw { uint32_t b; float lx, ly, rx, ry, lt, rt; int kind; uint32_t ui, phys; };
 
@@ -121,6 +123,26 @@ static bool xinput_read(int port, Raw* r)
     return true;
 }
 
+/* --- vibration --------------------------------------------------------------------- */
+static uint32_t motors(uint64_t now)        /* as s_rumble: what the pulses of this moment and the player's setting come to */
+{
+    const uint32_t on = (uint32_t)InterlockedCompareExchange(&s_rumble, 0, 0);
+    float lo = (on >> 16) / 65535.0f, hi = (on & 0xFFFF) / 65535.0f;
+    AcquireSRWLockShared(&s_lock);
+    for (const auto& p : s_pulse) if (now < p.end) {
+        const float t = now > p.at ? (float)(now - p.at) / (float)(p.end - p.at) : 0, k = 1 - t * t;      /* full at first, then dying away */
+        lo = fmaxf(lo, p.low * k); hi = fmaxf(hi, p.high * k);
+    }
+    ReleaseSRWLockShared(&s_lock);
+    const float k = lair_set[S_RUMBLE] * 655.35f; return (uint32_t)(lo * k) << 16 | (uint32_t)(hi * k);
+}
+static void motors_set(bool sdl, int pad, uint32_t v)
+{
+    const Uint16 lo = (Uint16)(v >> 16), hi = (Uint16)v;
+    if (sdl) { if (s_open[pad]) SDL_RumbleGamepad(s_open[pad], lo, hi, v ? 1000 : 0); }
+    else if (s_xset) { XINPUT_VIBRATION x = { lo, hi }; s_xset(pad, &x); }
+}
+
 /* --- keyboard and mouse ------------------------------------------------------------ */
 static bool focused(void) { DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid); return pid == GetCurrentProcessId(); }
 
@@ -131,6 +153,29 @@ bool lair_host_focused(void) { const int f = (int)lair_tune("front", -1); return
 bool lair_host_focused(void) { return focused(); }
 #endif
 static bool down(int vk) { return vk > 0 && vk < 255 && (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static bool alt_bound(void) { for (const auto& k : lair_key) for (int v : k) if (v == VK_MENU || v == VK_LMENU || v == VK_RMENU) return true; return false; }
+
+/* Shift beats the wings, and five taps of it are also the Windows shortcut for Sticky Keys, whose question takes the focus away
+ * in the middle of a fight. The shortcut is off while our window is in front. It is a setting of the whole session, so it is
+ * put back whenever we are not; nothing goes into the player's profile. Someone who uses Sticky Keys keeps them as they are. */
+static STICKYKEYS s_sticky; static volatile LONG s_sticky_off, s_stopped;
+static void sticky_shortcut_back(void) { if (InterlockedExchange(&s_sticky_off, 0)) SystemParametersInfoW(SPI_SETSTICKYKEYS, sizeof s_sticky, &s_sticky, 0); }
+static void sticky_shortcut_off(void)
+{
+    STICKYKEYS k = { sizeof k };
+    if (s_stopped || s_sticky_off || !SystemParametersInfoW(SPI_GETSTICKYKEYS, sizeof k, &k, 0) || (k.dwFlags & SKF_STICKYKEYSON)) return;
+    if (!(k.dwFlags & SKF_HOTKEYACTIVE)) {
+        /* Off already: the player wants it so, or an earlier game was killed before it could put it back. The profile knows. */
+        wchar_t v[16]; DWORD n = sizeof v;
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Accessibility\\StickyKeys", L"Flags", RRF_RT_REG_SZ, NULL, v, &n)) return;
+        const DWORD own = wcstoul(v, NULL, 10); if (!(own & SKF_HOTKEYACTIVE)) return;
+        k.dwFlags |= own & (SKF_HOTKEYACTIVE | SKF_CONFIRMHOTKEY);
+    }
+    s_sticky = k; k.dwFlags &= ~(DWORD)(SKF_HOTKEYACTIVE | SKF_CONFIRMHOTKEY);
+    if (SystemParametersInfoW(SPI_SETSTICKYKEYS, sizeof k, &k, 0)) InterlockedExchange(&s_sticky_off, 1);
+    if (s_stopped) sticky_shortcut_back();                                       /* the game ended in the middle of this */
+}
+void lair_host_input_stop(void) { InterlockedExchange(&s_stopped, 1); sticky_shortcut_back(); }
 
 static Raw keys_read(void)
 {
@@ -143,7 +188,11 @@ static Raw keys_read(void)
     auto on = [](int f) { return down(lair_key[f][0]) || down(lair_key[f][1]); };
     for (int i = 0; i < B_PAD; i++) if (on(i)) r.b |= 1u << i;
     if (down(VK_F1)) r.b |= H_F1;
-    if (down(VK_ESCAPE)) r.b |= lair_in_play() ? H_MENU : H_B;                   /* Esc: the pause menu, or one step back in a menu */
+    /* Esc: the pause menu, or one step back in a menu. Which one is settled when the key goes down: the game may pause or go
+     * on while it is still held, and the other button would then count as a new press. */
+    static uint32_t esc; if (!down(VK_ESCAPE)) esc = 0; else if (!esc) esc = lair_in_play() ? H_MENU : H_B;
+    r.b |= esc;
+    if (down(VK_MENU) && !alt_bound()) r.b = r.ui = 0;                           /* Alt+Tab and the like are for Windows */
     r.lx = (float)(on(B_RIGHT) - on(B_LEFT)); r.ly = (float)(on(B_BACKWARD) - on(B_FORWARD));
     if (r.lx && r.ly) { r.lx *= .7071f; r.ly *= .7071f; }
     r.lt = r.b & H_LT ? 1.0f : 0.0f; r.rt = r.b & H_RT ? 1.0f : 0.0f;
@@ -223,26 +272,31 @@ static DWORD WINAPI input_thread(LPVOID)
         HMODULE x = LoadLibraryW(L"xinput1_4.dll"); if (!x) x = LoadLibraryW(L"xinput9_1_0.dll");
         if (x) { s_xget = (XGet)GetProcAddress(x, "XInputGetState"); s_xset = (XSet)GetProcAddress(x, "XInputSetState"); }
     }
-    int kind = HK_XBOX, active = 0; LONG sent = -1; uint64_t plug = 0, renew = 0; uint32_t before = 0, ui_before = 0;
-    bool menu_input = false;
+    int kind = HK_XBOX, active = 0, shaking = 0; uint64_t plug = 0, renew = 0, step = 0; uint32_t before = 0, ui_before = 0, sent = 0;
+    bool menu_input = false, was_front = false, had = false, lost = false;       /* had: the active pad was there; lost: it went, and nothing was touched since */
     for (;; Sleep(2)) {
         const uint64_t now = GetTickCount64();
+        const bool capturing = InterlockedCompareExchange(&s_capture, 0, 0) != -1;
         Raw now_r = {}; now_r.kind = kind; bool have = false;
         const bool front = devices && focused();
+        if (front != was_front) { was_front = front; if (front) sticky_shortcut_off(); else sticky_shortcut_back(); }
         if (front || (sdl && now >= plug)) {
             if (sdl) {
                 SDL_UpdateGamepads();
                 if (now >= plug) { plug = now + 500; sdl_hotplug(); }
             }
             Raw pads[8]; bool on[8] = {};
-            for (int i = 0; i < 8; i++) { if (sdl) { on[i] = s_open[i] != NULL; if (on[i]) pads[i] = sdl_read(s_open[i]); } else on[i] = i < 4 && xinput_read(i, &pads[i]); }
+            for (int i = 0; i < 8; i++) { if (sdl) { on[i] = s_open[i] && SDL_GamepadConnected(s_open[i]); if (on[i]) pads[i] = sdl_read(s_open[i]); } else on[i] = i < 4 && xinput_read(i, &pads[i]); }
+            const bool gone = had && !on[active] && kind != HK_KEYBOARD;
             if (!on[active]) for (int i = 0; i < 8; i++) if (on[i]) { active = i; break; }
             for (int i = 0; i < 8; i++) if (on[i] && i != active && touched(pads[i]) && !touched(pads[active])) active = i;
+            had = on[active]; if (gone) lost = true; else if (had && touched(pads[active])) lost = false;
             if (front) {
                 const Raw k = keys_read();
                 int dx = 0, dy = 0; rsx_host_mouse_take_motion(&dx, &dy);
                 const bool pad_used = on[active] && touched(pads[active]), key_used = touched(k) || k.ui || dx || dy;
                 if (pad_used) kind = pads[active].kind; else if (key_used) kind = HK_KEYBOARD;
+                if (!gone && (touched(k) || k.ui)) lost = false;
                 if (on[active]) { now_r = pads[active]; have = true; }
                 pad_finish(&now_r); capture_step(now_r.phys);
                 now_r.b |= k.b; now_r.ui |= k.ui; if (k.lx || k.ly) { now_r.lx = k.lx; now_r.ly = k.ly; }
@@ -261,7 +315,7 @@ static DWORD WINAPI input_thread(LPVOID)
         if (now_r.lt < .06f) now_r.lt = 0; if (now_r.rt < .06f) now_r.rt = 0;
         /* A paused context may not read the pad at all until the menu closes.
          * Don't queue menu presses for it to replay on the first resumed frame. */
-        const uint32_t ui_went = now_r.ui & ~ui_before; ui_before = now_r.ui;
+        const uint32_t ui_went = capturing ? 0 : now_r.ui & ~ui_before; ui_before = now_r.ui;      /* the press that answers "Press..." is no menu command */
         const uint32_t ui = now_r.ui;
         menu_input = lair_ui_open || (ui & (1u << U_TOGGLE)) || (menu_input && (ui || touched(now_r)));
         if (menu_input) now_r = {};
@@ -274,18 +328,26 @@ static DWORD WINAPI input_thread(LPVOID)
         for (int i = 0; i < U_COUNT; i++) if (ui_went >> i & 1) s_pad.ui_presses[i]++;
         ReleaseSRWLockExclusive(&s_lock);
 
-        lair_ui_background();
-        LONG want = front && kind != HK_KEYBOARD ? InterlockedCompareExchange(&s_rumble, 0, 0) : 0;
-        if (want != sent || (want && now >= renew)) {
-            const float k = lair_set[S_RUMBLE] / 100.0f; const Uint16 lo = (Uint16)((want >> 16 & 0xFFFF) * k), hi = (Uint16)((want & 0xFFFF) * k);
-            if (sdl && s_open[active]) SDL_RumbleGamepad(s_open[active], lo, hi, want ? 1000 : 0);
-            else if (s_xset) { XINPUT_VIBRATION v = { lo, hi }; s_xset(active, &v); }
-            sent = want; renew = now + 400;
-        }
+        lair_ui_background(lost);
+        if (shaking != active) { if (sent) motors_set(sdl, shaking, 0); shaking = active; sent = 0; }
+        const uint32_t want = front && kind != HK_KEYBOARD && !lair_ui_open && lair_in_play() ? motors(now) : 0;
+        /* A fading pulse changes all the time: at most some thirty messages a second, more would clog a Bluetooth pad. */
+        if (want != sent ? !want || now >= step : want && now >= renew) { motors_set(sdl, active, want); sent = want; step = now + 30; renew = now + 400; }
     }
 }
 
 void lair_host_rumble(int small_on, int large) { InterlockedExchange(&s_rumble, (LONG)((uint32_t)(large * 257) << 16 | (small_on ? 0xA000u : 0u))); }
+
+void lair_host_rumble_pulse(float low, float high, int ms)
+{
+    if (ms <= 0) return;
+    auto unit = [](float v) { return v > 0 ? v < 1 ? v : 1 : 0; };
+    const uint64_t now = GetTickCount64();
+    AcquireSRWLockExclusive(&s_lock);
+    Pulse* p = s_pulse; for (auto& e : s_pulse) if (e.end < p->end) p = &e;
+    *p = { unit(low), unit(high), now, now + ms };
+    ReleaseSRWLockExclusive(&s_lock);
+}
 
 void lair_host_mouse(float* dx, float* dy)
 {
@@ -302,4 +364,4 @@ void lair_host_pad(HostPad* out)
 
 void lair_host_pad_peek(HostPad* out) { AcquireSRWLockExclusive(&s_lock); *out = s_pad; ReleaseSRWLockExclusive(&s_lock); }
 
-void lair_host_input_start(void) { CreateThread(NULL, 0, input_thread, NULL, 0, NULL); }
+void lair_host_input_start(void) { atexit(lair_host_input_stop); CreateThread(NULL, 0, input_thread, NULL, 0, NULL); }

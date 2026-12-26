@@ -7,7 +7,14 @@
  * queue: they set event bits that the guest's next cellSysutilCheckCallback
  * turns into CELL_SYSUTIL_OSKDIALOG_LOADED / FINISHED / UNLOADED. A generation
  * token rejects late notifications for an older dialog.
+ *
+ * Windows: the dialog has to live inside the title's own window (a second one
+ * would break fullscreen and could not be used with a pad), so whatever draws
+ * over the picture is the host, through g_osk_host_open and g_osk_host_close.
  */
+#if defined(_WIN32) && !defined(PS3RECOMP_DISABLE_NATIVE_OSK)
+#define PS3RECOMP_NATIVE_OSK 1   /* as in cellOskDialog.c */
+#endif
 #include "osk_native.h"
 #ifdef PS3RECOMP_NATIVE_OSK
 #include "cellOskDialog.h"
@@ -17,9 +24,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 extern uint32_t ppu_vm_size;   /* zero denotes the whole 32-bit mapping */
 
@@ -48,6 +57,20 @@ static struct {
 static void lock(void)   { while (atomic_flag_test_and_set_explicit(&s_lock, memory_order_acquire)) {} }
 static void unlock(void) { atomic_flag_clear_explicit(&s_lock, memory_order_release); }
 
+#if defined(_WIN32) && !defined(PS3RECOMP_TEST_NATIVE_OSK)
+/* The open hook copies the request, calls osk_native_did_open and returns; it
+ * runs on the title's thread, which must not wait. The answer comes later, from
+ * any thread, through osk_native_did_finish. Without a host LoadAsync fails and
+ * the title goes on as if the keyboard could not be shown. */
+void (*g_osk_host_open)(const OskNativeRequest* request);
+void (*g_osk_host_close)(uint64_t token);
+
+int  osk_native_available(void) { return g_osk_host_open != NULL; }
+void osk_native_open(const OskNativeRequest* request) { g_osk_host_open(request); }
+void osk_native_close(uint64_t token) { if (g_osk_host_close) g_osk_host_close(token); }
+void osk_native_confirm(uint64_t token) { (void)token; }
+#endif
+
 /* ---------------------------------------------------------------------------
  * Opt-in control mailbox (OSK_NATIVE_CONTROL_FILE) for unattended runs.
  *
@@ -57,8 +80,12 @@ static void unlock(void) { atomic_flag_clear_explicit(&s_lock, memory_order_rele
  * open generation, at most once. Commands present before the dialog opened are
  * discarded. Writers publish atomically (tools/native_osk_confirm.py).
  * -----------------------------------------------------------------------*/
-static int  s_control_initialized;
 static char s_control_path[4096];
+
+#ifdef _WIN32
+static uint64_t control_poll(void) { return 0; }   /* POSIX only */
+#else
+static int  s_control_initialized;
 
 static void control_init(void)   /* caller holds the lock */
 {
@@ -107,6 +134,7 @@ static uint64_t control_poll(void)   /* caller holds the lock */
     }
     return 0;
 }
+#endif
 
 /* ---------------------------------------------------------------------------
  * Guest input
@@ -294,6 +322,9 @@ static int32_t result_text(uint32_t ea, int unloading, uint64_t* closing_token)
         if (n && n < s.length && s.text[n - 1] >= 0xD800 && s.text[n - 1] <= 0xDBFF) n--;
         for (uint32_t i = 0; i < n; i++) vm_write16(str + i * 2, s.text[i]);
         vm_write16(str + n * 2, 0);
+    } else if (unloading && str && valid(str, 2)) {
+        /* A title that reads the text without the result must not find the last one. */
+        vm_write16(str, 0);
     }
     vm_write32(ea, (uint32_t)result);
     if (unloading) {

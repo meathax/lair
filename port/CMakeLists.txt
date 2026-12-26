@@ -16,15 +16,20 @@ set(LIFT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../work/lift" CACHE PATH "Lifter outpu
 get_filename_component(LIFT_DIR "${LIFT_DIR}" ABSOLUTE)
 set(PPU_DIR "${LIFT_DIR}/ppu")
 set(SPU_DIR "${LIFT_DIR}/spu_mix")
-option(LAIR_DEV "Developer build: symbols, console, diagnostics harness" ON)
-set(LAIR_X86_LEVEL "x86-64-v3" CACHE STRING "-march for the lifted code and the runtime")
+option(LAIR_DEV "Developer build: symbols, console, diagnostics harness; OFF: the form for players" ON)
+set(LAIR_X86_LEVEL "x86-64-v3" CACHE STRING "-march for the port, the lifted code and the runtime's SPU code")
 
 if(NOT EXISTS "${PPU_DIR}/ppu_recomp.h")
     message(FATAL_ERROR "No ppu_recomp.h in ${PPU_DIR}: run tools/lift.py on your own EBOOT first")
 endif()
 
 set(PS3RECOMP_DEBUG_INFO ${LAIR_DEV} CACHE BOOL "" FORCE)
-set(PS3RECOMP_X86_LEVEL "${LAIR_X86_LEVEL}" CACHE STRING "" FORCE)
+if(NOT LAIR_DEV)
+    # A player's PC need not have the Visual C++ runtime. The Vulkan SDK's libraries are made for the DLL runtime and would
+    # not link with this; without the SDK the toolkit's Vulkan renderer, which Lair does not use, is left out.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    unset(ENV{VULKAN_SDK})
+endif()
 # Keep the build machine's paths out of the binary.
 add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/clang:-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=.>")
 # Profile-guided build (scripts/pgo.sh): GEN counts what runs, a .profdata file made from that lays the hot code out together.
@@ -36,7 +41,16 @@ if(LAIR_PGO STREQUAL "GEN")
     file(GLOB LLVM_RT "${LLVM_BIN}/../lib/clang/*/lib/windows")
     link_directories(${LLVM_RT})
 elseif(LAIR_PGO)
-    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-use=${LAIR_PGO}>")
+    # A copy named after its content: with the same path a new profile would leave every command, and so every object, as it was.
+    file(SHA256 "${LAIR_PGO}" PGO_HASH)
+    string(SUBSTRING "${PGO_HASH}" 0 12 PGO_HASH)
+    file(GLOB PGO_OLD "${CMAKE_BINARY_DIR}/pgo-*.profdata")
+    list(REMOVE_ITEM PGO_OLD "${CMAKE_BINARY_DIR}/pgo-${PGO_HASH}.profdata")
+    if(PGO_OLD)
+        file(REMOVE ${PGO_OLD})
+    endif()
+    configure_file("${LAIR_PGO}" "${CMAKE_BINARY_DIR}/pgo-${PGO_HASH}.profdata" COPYONLY)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-use=${CMAKE_BINARY_DIR}/pgo-${PGO_HASH}.profdata>")
 endif()
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/sdk" EXCLUDE_FROM_ALL)
 target_compile_options(ps3recomp_runtime PRIVATE /w)
@@ -44,8 +58,12 @@ target_compile_options(ps3recomp_runtime PRIVATE /w)
 target_compile_definitions(ps3recomp_runtime PRIVATE SPU_FLOAT_MXCSR)
 # The big levels use several thousand textures; a smaller cache decodes them again every frame.
 target_compile_definitions(ps3recomp_runtime PRIVATE RSX_DRAW_ENGINE_TEXTURE_CACHE=8192)
+# These two set that rounding and need the lifted code's CPU level for it: without AVX2 and FMA spu_helpers.h leaves it out,
+# and every SPU job runs with the host's rounding. The rest of the runtime stays as it is: AVX2 gains nothing in the vertex
+# code and costs the texture hash (eng_bytes_hash) a third of its speed.
 set_property(SOURCE "${PS3RECOMP_DIR}/runtime/spu/spu_channels.c" "${PS3RECOMP_DIR}/runtime/spu/spu_interp.c"
-    TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY COMPILE_OPTIONS /clang:-frounding-math)
+    TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY COMPILE_OPTIONS
+    -march=${LAIR_X86_LEVEL} /clang:-ffp-contract=off /clang:-frounding-math)
 
 # --- firmware import table ---------------------------------------------------
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -98,7 +116,8 @@ set(ZLIB "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib")
 enable_language(RC)
 file(GLOB RES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/*.ico" "${CMAKE_CURRENT_SOURCE_DIR}/res/launcher/*.jpg")
 set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/res/lair.rc" PROPERTIES OBJECT_DEPENDS "${RES}")
-set(THIRD "${CMAKE_CURRENT_SOURCE_DIR}/res/lair.rc" "${IMGUI}/imgui.cpp" "${IMGUI}/imgui_draw.cpp" "${IMGUI}/imgui_tables.cpp" "${IMGUI}/imgui_widgets.cpp" "${IMGUI}/backends/imgui_impl_dx12.cpp"
+# (the linker merges lair.manifest with its own; in lair.rc it would be a second one)
+set(THIRD "${CMAKE_CURRENT_SOURCE_DIR}/res/lair.rc" "${CMAKE_CURRENT_SOURCE_DIR}/res/lair.manifest" "${IMGUI}/imgui.cpp" "${IMGUI}/imgui_draw.cpp" "${IMGUI}/imgui_tables.cpp" "${IMGUI}/imgui_widgets.cpp" "${IMGUI}/backends/imgui_impl_dx12.cpp"
     "${ZLIB}/adler32.c" "${ZLIB}/crc32.c" "${ZLIB}/inffast.c" "${ZLIB}/inflate.c" "${ZLIB}/inftrees.c" "${ZLIB}/zutil.c")
 add_executable(Lair ${PORT_SOURCES} ${THIRD} ${SCAFFOLD} "${HLE_NID_TABLE}" $<TARGET_OBJECTS:lair_ppu> $<TARGET_OBJECTS:lair_spu>)
 target_include_directories(Lair PRIVATE ${LAIR_INCLUDES} "${IMGUI}")
@@ -107,9 +126,13 @@ target_compile_definitions(Lair PRIVATE _CRT_SECURE_NO_WARNINGS $<$<BOOL:${LAIR_
 target_link_libraries(Lair PRIVATE ps3recomp_runtime dbghelp user32 gdi32 winmm d3d12 dxgi
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib" delayimp)
 set_target_properties(Lair PROPERTIES LINKER_LANGUAGE CXX)
-target_link_options(Lair PRIVATE /OPT:REF /STACK:16777216 /DELAYLOAD:SDL3.dll)
+# (Windows N has no Media Foundation: main.cpp says so, where the loader would only refuse to start the program)
+target_link_options(Lair PRIVATE /OPT:REF /STACK:16777216 /DELAYLOAD:SDL3.dll /DELAYLOAD:MFPlat.DLL /DELAYLOAD:MFReadWrite.dll)
 add_custom_command(TARGET Lair POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/SDL3.dll" "$<TARGET_FILE_DIR:Lair>")
 if(LAIR_DEV)
     target_link_options(Lair PRIVATE /DEBUG /PDBALTPATH:Lair.pdb)
+else()
+    set_target_properties(Lair PROPERTIES WIN32_EXECUTABLE ON)      # no console window; what it prints goes to data/lair.log
+    target_link_options(Lair PRIVATE /ENTRY:mainCRTStartup)
 endif()

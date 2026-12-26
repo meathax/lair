@@ -41,10 +41,12 @@ struct VdecFf {
 
 static bool mf_ready(void)
 {
-    static int state = -1;
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);   /* per thread; S_FALSE / RPC_E_CHANGED_MODE are both fine */
-    if (state < 0) state = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE)) ? 1 : 0;
-    return state == 1;
+    /* Per thread: the decoder is opened on one and used on another. S_FALSE and
+     * RPC_E_CHANGED_MODE are both fine. */
+    static thread_local const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    (void)com;
+    static const bool ok = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    return ok;
 }
 
 /* Exp-Golomb read over at most a few bytes of a slice header. */
@@ -230,6 +232,7 @@ static void receive(VdecFf* d, vdec_ff_emit_fn emit, void* cb)
 extern "C" int vdec_ff_decode(VdecFf* d, const u8* au, u32 size, u32 token, vdec_ff_emit_fn emit, void* cb)
 {
     if (!size) return 0;
+    mf_ready();
     begin_stream(d);
     IMFSample* s = nullptr; IMFMediaBuffer* b = nullptr; BYTE* p = nullptr;
     if (FAILED(MFCreateSample(&s)) || FAILED(MFCreateMemoryBuffer(size, &b))) { drop(s); return -1; }

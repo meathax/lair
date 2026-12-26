@@ -656,11 +656,10 @@ static int rsx_vp_decompile_impl(
          * INF and NaN included, is 0. IEEE gives NaN, and one RCP of a zero
          * distance then poisons a whole lighting sum -- Tornado Outbreak's UI
          * text came out NaN, which the FP's NaN guard turned into black. */
-        /* Scalar logic per component: glslang's HLSL front end (the Metal
-         * path) does not take || on vectors. */
-        "float vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n"
-        "float4 vp_mul(float4 a, float4 b) { return float4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y),"
-        " vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\n"
+        /* Two selects, not ||: glslang's HLSL front end (the Metal path) does
+         * not take || on vectors, and FXC compiles this faster than four
+         * scalar products. */
+        "float4 vp_mul(float4 a, float4 b) { return (a == 0.0) ? (float4)0.0 : ((b == 0.0) ? (float4)0.0 : a * b); }\n"
         "float vp_dot3(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z; }\n"
         "float vp_dot4(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n");
 

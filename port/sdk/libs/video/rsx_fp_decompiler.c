@@ -556,6 +556,29 @@ static void out_puts(Out* o, const char* s)
     o->p[o->len] = '\0';
 }
 
+/* A register file (r or h) as the body uses it, declared up to the highest
+ * register it names and cleared: RSX programs routinely read a register lane
+ * before writing it (the hardware reads undefined), but HLSL rejects
+ * use-before-init (error X4000). Not all 48 of each: FXC took a fifth of a
+ * material's compile time to throw the unused ones away. */
+static void out_registers(Out* o, const char* body, char file)
+{
+    const char name[3] = { file, '[', '\0' };
+    u32 n = 0;
+    for (const char* q = strstr(body, name); q; q = strstr(q + 2, name)) {
+        const char b = q == body ? ' ' : q[-1];
+        if (b == '_' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) continue;
+        const u32 i = (u32)strtoul(q + 2, NULL, 10) + 1u;
+        if (i > n) n = i;
+    }
+    if (!n) return;
+    char line[48];
+    snprintf(line, sizeof line, "    float4 %c[%u]; ", file, n);
+    out_puts(o, line);
+    for (u32 i = 0; i < n; i++) { snprintf(line, sizeof line, "%c[%u] = ", file, i); out_puts(o, line); }
+    out_puts(o, "(float4)0;\n");
+}
+
 /* Decoded view of one source word. */
 typedef struct {
     u32 type;       /* FP_REG_TYPE_* */
@@ -899,12 +922,8 @@ static int rsx_fp_decompile_internal(
     Out o = { out, out_size, 0, 1 };
     out[0] = '\0';
     out_puts(&o,
-        "    float4 r[48]; float4 h[48];\n"
-        /* Fully initialise both register files: RSX programs routinely read a
-         * register lane before writing it (the hardware reads undefined), but
-         * HLSL rejects use-before-init (error X4000). Zero everything. */
-        "    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n"
-        /* Condition-code registers for exec_if predication / set_cond. Reset
+        /* (The register files go in front of this: out_registers.)
+         * Condition-code registers for exec_if predication / set_cond. Reset
          * to 0 (NV40 CC power-up state). Dead in non-predicated programs. */
         "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n");
     /* RSX_FP_DEBUG=<structural hash hex>:<n>:<reg[.swz]>: in the program
@@ -1652,7 +1671,7 @@ static int rsx_fp_decompile_internal(
      * projections came out as solid dark rectangles, and whole floors black. */
     for (u32 u = 0; u < 16; u++) {
         if (!((s_shadow_mask >> u) & 1u) || ((tex_sep_mask >> u) & 1u)) continue;
-        char tn[24], fn[2400];
+        char tn[24], fn[4096];
         int taps = 1;
         rsx_shadow_quality(&taps, NULL, NULL);
         snprintf(tn, sizeof tn, tex_sep_mask ? "rsx_tex%u" : "rsx_tex[%u]", u);
@@ -1670,7 +1689,7 @@ static int rsx_fp_decompile_internal(
                       op = flip[s_shadow_func[u] & 7u]; } }
         if (s_shadow_func[u] == 7u)
             snprintf(fn, sizeof fn, "float4 rsx_shadow%u(float3 c) { return (float4)1.0; }\n", u);
-        else if (taps > 1)
+        else if (taps > 1) {
             /* RSX_SHADOW_QUALITY above low: taps x taps bilinear compares,
              * one texel apart, centred on the lookup and weighted as a tent
              * (1 2 1 for three), so the edge fades out instead of stepping.
@@ -1689,7 +1708,7 @@ static int rsx_fp_decompile_internal(
              * texel space via ddx/ddy keeps every tap on the receiver's own
              * surface (guarded on degenerate/silhouette quads). Same 24-bit
              * compare as the single tap. */
-            snprintf(fn, sizeof fn,
+            int n = snprintf(fn, sizeof fn,
                 "float4 rsx_shadow%u(float3 c) {\n"
                 "    float w, h; %s.GetDimensions(w, h);\n"
                 "    float2 tc = c.xy * float2(w, h);\n"
@@ -1704,7 +1723,31 @@ static int rsx_fp_decompile_internal(
                 "        ? float2(dcy.y * dcx.z - dcx.y * dcy.z, -dcy.x * dcx.z + dcx.x * dcy.z) / det\n"
                 "        : float2(0.0, 0.0);\n"
                 "    dz = clamp(dz, -0.005, 0.005);\n"
-                "    float s = 0.0;\n"
+                "    float s = 0.0;\n", u, tn, (double)(taps - 1) * 0.5);
+            if (taps == 3) {
+                /* The usual size ("medium", "high"): the loop below with its
+                 * weights worked out, a row of four texels at a time. FXC
+                 * took most of a material's compile time for the loop. */
+                n += snprintf(fn + n, sizeof fn - n,
+                    "    float4 wx = float4(1.0 - f.x, 2.0 - f.x, 1.0 + f.x, f.x);\n"
+                    "    float4 wy = float4(1.0 - f.y, 2.0 - f.y, 1.0 + f.y, f.y);\n"
+                    "    int4 qx = clamp(i0.x + int4(0, 1, 2, 3), 0, lim.x);\n"
+                    "    int4 qy = clamp(i0.y + int4(0, 1, 2, 3), 0, lim.y);\n"
+                    "    float4 zx = ((float4(qx) + 0.5) - tc.x) * dz.x;\n"
+                    "    float4 zy = ((float4(qy) + 0.5) - tc.y) * dz.y;\n"
+                    "    float4 d;\n");
+                for (int k = 0; k < 4; k++) {
+                    const char y = "xyzw"[k];
+                    n += snprintf(fn + n, sizeof fn - n,
+                        "    d = float4(%s.Load(int3(qx.x, qy.%c, 0)).x, %s.Load(int3(qx.y, qy.%c, 0)).x,\n"
+                        "               %s.Load(int3(qx.z, qy.%c, 0)).x, %s.Load(int3(qx.w, qy.%c, 0)).x);\n"
+                        "    s += dot((floor(saturate(c.z + (zx + zy.%c)) * 16777215.0 + 0.5) %s"
+                        " floor(saturate(d) * 16777215.0 + 0.5)) ? wx * wy.%c : (float4)0.0, (float4)1.0);\n",
+                        tn, y, tn, y, tn, y, tn, y, y, op, y);
+                }
+                snprintf(fn + n, sizeof fn - n, "    return (float4)(s * 0.0625);\n}\n");
+            } else
+            snprintf(fn + n, sizeof fn - n,
                 "    [unroll] for (int y = 0; y <= %d; y++) {\n"
                 "        float ty0 = (y < %d) ? (float)min(y + 1, %d - y) : 0.0;\n"
                 "        float ty1 = (y > 0) ? (float)min(y, %d - y + 1) : 0.0;\n"
@@ -1721,10 +1764,9 @@ static int rsx_fp_decompile_internal(
                 "        }\n"
                 "    }\n"
                 "    return (float4)(s * %.9g);\n"
-                "}\n", u, tn, (double)(taps - 1) * 0.5,
-                taps, taps, taps, taps, taps, taps, taps, taps, tn, op,
+                "}\n", taps, taps, taps, taps, taps, taps, taps, taps, tn, op,
                 1.0 / ((double)((taps + 1) / 2 * (taps / 2 + 1)) * (double)((taps + 1) / 2 * (taps / 2 + 1))));
-        else
+        } else
             /* The four texels of the bilinear footprint, fetched by integer
              * coordinate (a gather at the exact texel corner can round into
              * the neighbouring block, which speckled self-shadowed surfaces),
@@ -1808,6 +1850,8 @@ static int rsx_fp_decompile_internal(
         out_puts(&p, "};\n"
                      "PSOutput main(PSInput input) {\n");
     }
+    out_registers(&p, o.p, 'r');
+    out_registers(&p, o.p, 'h');
 
     if (!o.ok || !p.ok) return -1;
     if (o.len + p.len + 1 > out_size) return -1;

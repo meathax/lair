@@ -9,6 +9,7 @@
 #include "settings.h"
 #include "tune.h"
 #include "camera.h"
+#include "host_input.h"
 #include <windows.h>
 #include <math.h>
 #include <stdio.h>
@@ -74,14 +75,28 @@ void func_0017F63C(ppu_context* ctx)
     if (body) for (int i = 0; i < 3; i++) w0[i] = g_rf(body + 0xA0 + 4 * i);
     const bool own = lair_set[S_CONTROLS] != 0;
     if (tune) {
-        scaled(tune + 0xEC, own ? TUNE("yaw", 1.4f) * lair_set[S_TURN_SPEED] / 100 : 1);
-        scaled(tune + 0xDC, own ? TUNE("pitch", 1.2f) * lair_set[S_TURN_SPEED] / 100 : 1);
+        /* Full stick turns 100 degrees a second, up to 15 % more when slow, and climbs and dives 72 -- in every way of flying.
+         * The game has its own numbers for each: free flight (0) adds 30 x stick^2 by itself, the brake (3) does not, a dive
+         * steeper than 35 degrees (7) has a pair of its own. State 8 is the slam into the ground: left alone. */
+        const uint32_t st = g_r32(c + 0x574); const float ts = lair_set[S_TURN_SPEED] / 100.0f, x = g_rf(c + 0x424), xx = x * x < 1 ? x * x : 1;
+        float slow = (g_rf(c + 0xE0) - 60) / 60; slow = slow < 0 ? 0 : slow > 1 ? 1 : slow; slow = 1 - slow * slow * (3 - 2 * slow);
+        const float g = ts * (st == 0 || st == 3 || st == 7 ? 1 + TUNE("slowturn", .15f) * slow : 1), yaw_ = TUNE("yaw", 1.4f), pitch_ = TUNE("pitch", 1.2f);
+        scaled(tune + 0xEC, !own ? 1 : st == 0 ? yaw_ * g + .6f * (g - 1) * xx : st == 3 ? (yaw_ + .6f * xx) * g : yaw_ * ts);
+        scaled(tune + 0xDC, own ? pitch_ * ts : 1); scaled(tune + 0xE4, own ? pitch_ * ts : 1);                       /* nose above, below the horizon */
+        scaled(tune + 0x15C, own && st != 8 ? (yaw_ + .6f * xx) * g * (50 / 60.0f) : 1); scaled(tune + 0x158, own && st != 8 ? pitch_ * ts * (60 / 65.0f) : 1);
+        scaled(tune + 0x20, own ? TUNE("couple", .4f) : 1);                                /* what a turn takes from the climb: a fifth of its rate, not half */
     }
+    if (tune) scaled(tune + 0x28, own ? TUNE("turnstart", 2) : 1);               /* how quickly a turn builds up: input.cpp eases the stick already */
     const ppu_context in = *ctx;
     func_0017F63C_lifted(ctx);
     lair_flight_seen(c);
-    static ULONGLONG last; const ULONGLONG now = GetTickCount64(); InterlockedAdd64(&s_clock, now - last < 100 ? (LONG64)(now - last) : 100); last = now;
+    static ULONGLONG last; const ULONGLONG now = GetTickCount64(); InterlockedAdd64(&s_clock, now - last < 100 ? (LONG64)(now - last) : 100);
+    if (now - last > 250) who = 0;               /* the game skips this during scenes, pursuits and the air fight: heights and angles from before are no measure */
+    last = now;
     const float dt = g_rf(c + 0x130); const uint32_t state = g_r32(c + 0x574);
+    /* Felt in the hands: the dash, and lighter the dodges and the half turn. */
+    static uint32_t felt = 99; if (own && state != felt) { if (state == 0xA) lair_host_rumble_pulse(.55f, .35f, 280); else if (state == 0x12 || state == 0x13 || state == 0x14) lair_host_rumble_pulse(.2f, .35f, 170); }
+    felt = state;
 #ifdef LAIR_DEV
     static uint32_t was = 99; if (state != was) { printf("[flight] state %u -> %u\n", was, state); fflush(stdout); was = state; }
 #endif
@@ -101,35 +116,64 @@ void func_0017F63C(ppu_context* ctx)
     const float d = cp * cp > .02f ? cp * cp : .02f;                  /* w.y = ry - sp rr, w.f = rr - sp ry */
     const float ry = (wy + sp * wf) / d, rr = wf + sp * ry;
 
+    /* The body follows the target like a critically damped spring: S sets how quickly, and the gain and the way it still
+     * goes after the stick is let go follow from it. Only with exactly these two does it neither overshoot nor swing back. */
+    const float SM = TUNE("smooth", 40), K = SM / 4, S = 1 - expf(-dt * SM);
     /* How fast the targets move. Letting go of the stick stops them at once, a moment ahead of the body: they are put
      * where the body comes to rest by itself, so that it does not swing back. */
     static float tp0, ty0; static bool held_p, held_y;
-    const bool on_p = fabsf(g_rf(c + 0x418)) > .02f, on_y = fabsf(g_rf(c + 0x424)) > .02f;
+    const bool on_p = lair_stick.pitch || fabsf(g_rf(c + 0x418)) > .02f, on_y = lair_stick.turn || fabsf(g_rf(c + 0x424)) > .02f;
     float tp = g_rf(c + 0x4F0), ty = g_rf(c + 0x4F4);
     float vp = who == c ? wrap(tp - tp0) / dt : 0, vy = who == c ? wrap(ty - ty0) / dt : 0;
     if (fabsf(vp) > 6) vp = 0;
     if (fabsf(vy) > 6) vy = 0;
-    if (who == c && state == 0) {
-        const float coast = TUNE("coast", .05f);
+    static float idle, fired = 9; const bool steady = state == 0 || state == 3 || state == 7;       /* flying, braking, diving steeper than 35 degrees */
+    { HostPad h; lair_host_pad_peek(&h); fired = h.held & H_X ? 0 : fired + dt; }
+    idle = who != c || on_p || !steady ? 0 : idle + dt;
+    if (who == c && steady) {
+        const float coast = 2 / SM;
         if (held_y && !on_y) { ty = wrap(yaw + ry * coast); vy = 0; g_wf(c + 0x4F4, ty); }
         if (held_p && !on_p) { tp = pitch - fabsf(roll) * BANK_PITCH + rp * coast; vp = 0; g_wf(c + 0x4F0, tp); }
-        /* Level flight again after a moment without a push: gently, and slower the closer it is. */
-        static float idle; idle = on_p ? 0 : idle + dt;
-        if (lair_set[S_AUTO_LEVEL] && !lair_camera_steers() && idle > TUNE("lvwait", .5f)) {
-            const float ease = (idle - TUNE("lvwait", .5f)) / TUNE("lvease", 1.0f), most = TUNE("lvrate", .5f) * (ease < 1 ? ease : 1);
-            const float step = limit(-tp * TUNE("lvk", 1.6f), most); tp += step * dt; vp = step; g_wf(c + 0x4F0, tp);
+        /* Level flight again after a moment without a push: sooner and quicker out of a dive than out of a climb, later when it
+         * is nearly level, slower the closer it is, and not while the player aims at something with fire. */
+        const bool dive = tp > 0; const float near_ = 1 - (fabsf(tp) < .35f ? fabsf(tp) / .35f : 1);
+        const float wait = (dive ? TUNE("lvwaitd", .3f) : TUNE("lvwait", .5f)) + TUNE("lvnear", .7f) * near_;
+        if (lair_set[S_AUTO_LEVEL] && !lair_camera_steers() && idle > wait && fired > TUNE("lvfire", 1)) {
+            float ease = (idle - wait) / (dive ? TUNE("lveased", .6f) : TUNE("lvease", 1)); ease = ease < 1 ? ease * ease * (3 - 2 * ease) : 1;
+            const float step = limit(-tp * (dive ? 2.0f : 1.6f), (dive ? TUNE("lvrated", .8f) : TUNE("lvrate", .5f)) * ease); tp += step * dt; vp = step; g_wf(c + 0x4F0, tp);
         }
+    }
+    /* The ground and the top of the level: the nose comes round in time for the speed. (The game only limits the angle by the
+     * height, which is too late for a fast dive.) Not while the player pushes on into a slam, where the game would do one, nor
+     * with both triggers held to land. */
+    static float y0, sink; const float y = g_rf(g_r32(c + 0x80) + 0x34);          /* followed through every move, or the first frame after one would see a fall */
+    sink = who == c ? sink + (limit((y0 - y) / dt, 200) - sink) * (1 - expf(-dt * 20)) : 0; y0 = y;
+    if (who == c && steady && TUNE("guard", 1)) {
+        const float v = g_rf(c + 0xE0) > 30 ? g_rf(c + 0xE0) : 30;
+        float low = 1e6f;                                    /* the heights the game measured in this frame: here, and 50 units ahead */
+        if (fabsf(y - g_rf(c + 0x1150) - g_rf(c + 0x1178)) < .1f) low = g_rf(c + 0x1178);
+        if (fabsf(y - g_rf(c + 0x1184) - g_rf(c + 0x1188)) < .1f && g_rf(c + 0x1188) < low) low = g_rf(c + 0x1188);
+        const float W = TUNE("pullrate", 1.4f), clear = TUNE("clearance", 10), lead = TUNE("pulllead", .4f), top = g_rf(c + 0x8D4);
+        auto most = [&](float room) { const float x = (room < 0 ? 0 : room) * W / v; return x < 1 ? acosf(1 - x) : 1.571f; };
+        HostPad h; lair_host_pad_peek(&h); const uint32_t area = g_r32(c + 0x1C);
+        const bool slam = lair_stick.dive > .4f && tp > .52f && vm_base[c + 0x568] && !vm_base[c + 0x1180] && area && (g_r32(area + 0x760) & g_r32(c + 0x8E4) & 0x20);
+        float want = tp;
+        if (!slam && !(h.lt > .1f && h.rt > .1f)) want = fminf(want, most(low - clear - (sink > 0 ? sink : 0) * lead));
+        if (top < 1e30f) want = fmaxf(want, -most(top - y - clear + (sink < 0 ? sink : 0) * lead));
+        if (want != tp) { tp = tp0 + limit(want - tp0, 2.2f * dt); vp = (tp - tp0) / dt; g_wf(c + 0x4F0, tp); }
     }
     held_p = on_p; held_y = on_y; tp0 = tp; ty0 = ty;
 
-    const float K = TUNE("k", 12), S = 1 - expf(-dt * TUNE("smooth", 25));
+    /* (vp / SM: how far the body has to trail a moving target. Counted as an error it would make the turn too fast.) */
     const float ep = wrap(tp + fabsf(roll) * BANK_PITCH - pitch), ey = wrap(ty - yaw), er = wrap(g_rf(c + 0x4F8) - roll);
-    float np = limit(vp + K * ep, TUNE("pmax", 2.4f));
-    float ny = limit(vy + K * ey, TUNE("ymax", 3.0f));
+    float np = limit(vp + K * (ep - vp / SM), TUNE("pmax", 2.8f));
+    float ny = limit(vy + K * (ey - vy / SM), TUNE("ymax", 4.0f));
     np = rp + (np - rp) * S; ny = ry + (ny - ry) * S;
-    /* the roll is a critically damped spring: it eases into the bank and out of it */
-    const float kr = TUNE("rollk", 9);
-    float nr = rr + (kr * kr * er - 2 * kr * rr) * dt; nr = limit(nr, 7);
+    /* The roll is a critically damped spring as well: it eases into the bank and out of it. Solved exactly, so that it is the
+     * same at every frame rate; its speed goes on from the last frame's end unless a collision changed the roll. */
+    static float rv, rset; const float kr = TUNE("rollk", 9), r0 = who == c && fabsf(rr - rset) < .5f ? rv : rr;
+    const float rq = r0 - kr * er, rf = expf(-kr * dt), nr = limit(((rq * dt - er) * rf + er) / dt, 7);
+    rv = (r0 - kr * rq * dt) * rf; rset = nr;
 
     const float w[3] = { ny * 0 + np * right[0] + nr * fwd[0], ny + nr * fwd[1], np * right[2] + nr * fwd[2] };
     const uint32_t v = (uint32_t)in.gpr[1] - 0x400;

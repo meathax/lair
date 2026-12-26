@@ -6,7 +6,7 @@
 void lair_ui_start(void);
 void lair_pc_menu(bool from_game_menu);       /* opens PC SETTINGS; any thread */
 void lair_quit_question(void);                /* "Quit to Windows?"; any thread */
-void lair_ui_background(void);                /* called all the time by the input thread, also while nothing is drawn */
+void lair_ui_background(bool pad_lost);       /* called all the time by the input thread, also while nothing is drawn */
 extern volatile long lair_ui_open;            /* something of ours is up: the game sees a pad nobody touches */
 
 /* input.cpp: presses buttons for the game (the console's bits), whatever the player holds. */

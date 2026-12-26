@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <string>
 #include <vector>
@@ -36,7 +37,7 @@ const SettingDef lair_setting_defs[S_COUNT] = {
 
     { "antialiasing", 1, 0, 4, 1, "Edge Smoothing", "Smooths jagged edges. MSAA looks best, FXAA is the fastest.", n_aa },
     { "anisotropic", 4, 0, 4, 1, "Texture Filtering", "Keeps ground and walls sharp when seen at a low angle.", n_aniso },
-    { "shadows", 1, 0, 2, 1, "Shadow Quality", "Finer, softer shadows.", n_shadows },
+    { "shadows", 1, 0, 2, 1, "Shadow Quality", "Finer, softer shadows. Takes effect the next time the game starts.", n_shadows },
     { "motion_blur", 1, 0, 1, 1, "Motion Blur", "The original's blur of the world at speed.", n_off_on },
     { "depth_of_field", 1, 0, 1, 1, "Depth of Field", "The original's soft focus on far things.", n_off_on },
     { "bloom", 100, 0, 100, 10, "Bloom", "The glow around bright light.", nullptr, "%d%%" },
@@ -53,7 +54,7 @@ const SettingDef lair_setting_defs[S_COUNT] = {
     { "auto_level", 1, 0, 1, 1, "Level Out", "The dragon levels out when you let go of the stick. Off: it keeps its climb or dive, as on PS3.", n_off_on },
     { "mouse_steers", 1, 0, 1, 1, "Mouse Flight", "On: the dragon flies where you look with the mouse. Off: the mouse only looks around.", n_off_on },
     { "lock_on_toggle", 0, 0, 1, 1, "Lock-On", "Hold: locked while you hold the button. Toggle: a press locks on, another lets go.", n_hold_toggle },
-    { "lock_on_camera", 1, 0, 1, 1, "Lock-On Camera", "The camera keeps the locked target in view. Flick the right stick to change targets.", n_off_on },
+    { "lock_on_camera", 1, 0, 1, 1, "Lock-On Camera", "The camera keeps the locked target in view. With the Enhanced controls, flick the right stick to change targets.", n_off_on },
     { "lock_on_steering", 1, 0, 1, 1, "Lock-On Steering", "The dragon turns towards the locked target by itself while you leave the stick alone.", n_off_on },
 
     { "rumble", 100, 0, 100, 10, "Vibration", "The strength of the controller's motors.", nullptr, "%d%%" },
@@ -82,7 +83,7 @@ static std::vector<std::string> s_other;
 static std::string ini_path(void)
 {
     if (const char* e = getenv("LAIR_INI")) return e;
-    char p[MAX_PATH]; GetModuleFileNameA(NULL, p, MAX_PATH);
+    char p[1024] = ""; GetModuleFileNameA(NULL, p, sizeof p);
     std::string s(p); return s.substr(0, s.find_last_of("\\/") + 1) + "Lair.ini";
 }
 static int clamp(int id, int v) { const SettingDef& d = lair_setting_defs[id]; return v < d.lo ? d.lo : v > d.hi ? d.hi : v; }
@@ -131,6 +132,7 @@ void lair_settings_save(void)
 int lair_fps_limit(void) { static const int k[] = { 30, 60, 90, 120, 144, 165, 240, 0 }; return k[lair_set[S_FPS] & 7]; }
 
 /* The game draws 1280 x 720; everything else is a multiple of that. */
+static float s_scale;            /* what the renderer was last told */
 static float scale(void)
 {
     static const float k[] = { 0, 1, 1.5f, 2, 3, 4, 6 }; const int r = lair_set[S_RESOLUTION];
@@ -154,7 +156,7 @@ static void video_env(void)
     static const int ww[] = { 1280, 1600, 1920, 2560, 3200, 3840 };
     env("RSX_DISPLAY", "%s", mode[lair_set[S_DISPLAY]]);
     env("RSX_WINDOW", "%dx%d", ww[lair_set[S_WINDOW]], ww[lair_set[S_WINDOW]] * 9 / 16);
-    env("RSX_SCALE", "%.4f", scale());
+    s_scale = scale(); env("RSX_SCALE", "%.4f", s_scale);
     env("RSX_VSYNC", "%d", lair_set[S_VSYNC]);
     env("RSX_HDR", "%d", lair_set[S_HDR]);
     env("RSX_HDR_WHITE", "%d", lair_set[S_HDR_WHITE]);
@@ -172,6 +174,20 @@ void lair_settings_startup(void)
     if (own_video()) return;
     video_env(); video_live();
     static const char* const sh[] = { "low", "medium", "high" }; env("RSX_SHADOW_QUALITY", "%s", sh[lair_set[S_SHADOWS]]);
+    if (!lair_set[S_SHADOWS]) env("RSX_SHADOW_SCALE", "%d", 1);      /* "Original": the game's own map size, whatever the picture's */
+}
+
+void lair_settings_follow_screen(void)
+{
+    static ULONGLONG next; static float last; const ULONGLONG t = GetTickCount64();
+    if (t < next) return;
+    next = t + 500;
+    if (lair_set[S_RESOLUTION] || !lair_set[S_DISPLAY] || own_video()) return;
+    /* A minimised window is on no screen. A new size counts when it is seen twice: screens change in steps. */
+    HWND own = FindWindowA("ps3recomp_d3d12_engine", NULL); if (!own || IsIconic(own)) return;
+    const float now = scale();
+    if (now == last && fabsf(now - s_scale) > .0005f) { video_env(); g_rsx_display_reload = 1; }
+    last = now;
 }
 
 void lair_setting_put(int id, int value)

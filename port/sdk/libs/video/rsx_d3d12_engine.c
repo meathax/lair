@@ -71,12 +71,12 @@
 #define CALL0(o, m)     ((o)->lpVtbl->m((o)))
 #define RELEASE(p)      do { if (p) { (p)->lpVtbl->Release(p); (p) = NULL; } } while (0)
 
-#define ENG_MAX_OBJECTS   (4096 + 2 * RSX_DRAW_ENGINE_TEXTURE_CACHE)   /* the textures, as many retired ones, the targets and snapshots */
+#define ENG_MAX_OBJECTS   (8192 + 2 * RSX_DRAW_ENGINE_TEXTURE_CACHE)   /* the textures, as many retired ones, the targets and snapshots */
 #define ENG_HELPER_CONSTANTS 8   /* the helper passes' root constants (b0) */
-#define ENG_MAX_PIPES     4096
+#define ENG_MAX_PIPES     16384       /* never evicted: every render state of a long session */
 #define ENG_MAX_RECORDS   8192
-#define ENG_MAX_VIEWS     256
-#define ENG_MAX_BLOBS     4096
+#define ENG_MAX_VIEWS     4096        /* about two for each target the draw engine keeps */
+#define ENG_MAX_BLOBS     16384
 #define ENG_MAX_SAMPLERS  256
 #define ENG_MAX_BUFS      16384
 /* Where a reservation in the stage starts. Texture uploads are copied out of
@@ -158,10 +158,8 @@ typedef struct {
  * olive blotches on dark surfaces. So the scale is per target, and so is
  * everything that follows from it, from the target a pass draws into:
  * viewports, scissors and clear rectangles (recorded in guest pixels, scaled
- * at encoding), occlusion counts, depth-snapshot sizes, and WPOS -- a pass
- * into an unscaled target uses a second pipeline state whose fragment program
- * does not divide it (EngPipeline.ps_plain, built on first use). As the
- * Metal engine does (rsx_metal_backend.m, eng_obj_fx). */
+ * at encoding), occlusion counts, depth-snapshot sizes, and WPOS, whose
+ * divisor comes with each draw's constants (eng_fp_blob). */
 static float s_scale = 1.0f;
 static u32 s_scale_min = 64;
 /* RSX_SCALE_SQUARE: square power-of-two scene targets up to this size keep the
@@ -241,9 +239,10 @@ typedef struct {
     ID3D12PipelineState* pso[3];               /* by topology class: point, line, triangle */
     int failed[3];
     int live;
-    /* A fragment program that reads WPOS, at RSX_SCALE != 1: its text as
-     * the decompiler gave it (WPOS not divided), and that build's states,
-     * for passes into a target kept at the guest size. NULL otherwise. */
+    /* A fragment program that reads WPOS and has no constant block to take
+     * the divisor from (eng_fp_blob): its text as given (WPOS not divided),
+     * and that build's states, for passes into a target kept at the guest
+     * size at RSX_SCALE != 1. NULL otherwise. */
     char* ps_plain;
     ID3DBlob* ps1;
     ID3D12PipelineState* pso1[3];
@@ -446,11 +445,19 @@ static int s_tearing = 0;
  * compositor needs the GPU too; when another program keeps it busy, a present
  * can block for tens of milliseconds although the frame itself takes two, and
  * the walker, the game and its clock all wait with it. The swap chain then
- * tells when it can take a frame (its latency object, two frames deep), and a
- * frame that finds it full is rendered but not shown. Not in exclusive full
- * screen, which has no compositor. */
+ * tells when it can take a frame (its latency object, s_lat_frames deep), and
+ * a frame that finds it full is rendered but not shown. Not in exclusive full
+ * screen, which has no compositor.
+ *
+ * One frame deep with vsync: a second one waiting is a refresh more between
+ * the player's hand and the picture. Two where nothing waits for a turn, so
+ * that a frame is not dropped because the last one is still being drawn, and
+ * when the display misses its turns at one (eng_present_turn).
+ * RSX_FRAME_LATENCY=1|2 sets it. */
 static int s_present_skip;
 static HANDLE s_lat_wait;
+static int s_lat_frames = 2;
+static DWORD s_lat_hz = 60;            /* the display's refresh rate */
 static DWORD s_lat_ms;                 /* with vsync: how long a turn may take */
 static u32 s_presents_skipped;
 
@@ -514,7 +521,7 @@ static u64 eng_q_count(u32 qv, u64 c)
     return c;
 }
 static u32 s_clear_argb;
-static u32 s_fallback_depth[8]; static u32 s_fallback_n;
+static u32 s_fallback_depth[16]; static u32 s_fallback_n;
 static u32 s_present_center;                  /* last presented centre pixel, headless */
 static u32 s_stat_tex, s_stat_snap, s_stat_snap_reused, s_stat_buf, s_stat_rt;   /* created since the last RSX_OBJ_STATS line */
 
@@ -525,6 +532,37 @@ static u32 s_stat_tex, s_stat_snap, s_stat_snap_reused, s_stat_buf, s_stat_rt;  
 #define ENG_SNAP_POOL 64
 static struct { ID3D12Resource* res; DXGI_FORMAT fmt; u32 w, h; u64 fence; D3D12_RESOURCE_STATES state; } s_snap_pool[ENG_SNAP_POOL];
 static u32 s_snap_pool_n;
+/* The same for small colour targets, which a title makes and drops as it
+ * goes (pictures of distant objects): those of a guest size up to 256 on a
+ * side, the last ones let go, oldest first. */
+#define ENG_RT_POOL 128
+#define ENG_RT_POOL_DIM 256u
+#define ENG_RT_POOL_BYTES (64u << 20)
+static struct { ID3D12Resource* res; DXGI_FORMAT fmt; u32 w, h, bytes; D3D12_RESOURCE_STATES state; } s_rt_pool[ENG_RT_POOL];
+static u32 s_rt_pool_n, s_rt_pool_bytes;
+static void eng_rt_pool_drop(u32 i)
+{
+    s_rt_pool_n--;
+    s_rt_pool_bytes -= s_rt_pool[i].bytes;
+    memmove(&s_rt_pool[i], &s_rt_pool[i + 1], (s_rt_pool_n - i) * sizeof s_rt_pool[0]);
+}
+static void eng_rt_pool_keep(const EngObj* o)
+{
+    const u32 bytes = o->w * o->h * 8u;   /* (the widest format they have) */
+    while (s_rt_pool_n && (s_rt_pool_n >= ENG_RT_POOL || s_rt_pool_bytes + bytes > ENG_RT_POOL_BYTES)) {
+        RELEASE(s_rt_pool[0].res);
+        eng_rt_pool_drop(0);
+    }
+    const u32 i = s_rt_pool_n++;
+    s_rt_pool[i].res = o->res; s_rt_pool[i].fmt = o->fmt; s_rt_pool[i].state = o->state;
+    s_rt_pool[i].w = o->w; s_rt_pool[i].h = o->h; s_rt_pool[i].bytes = bytes;
+    s_rt_pool_bytes += bytes;
+}
+static void eng_rt_pool_empty(void)
+{
+    for (u32 i = 0; i < s_rt_pool_n; i++) RELEASE(s_rt_pool[i].res);
+    s_rt_pool_n = s_rt_pool_bytes = 0;
+}
 
 /* ---- small helpers -------------------------------------------------------- */
 
@@ -1169,6 +1207,11 @@ static void eng_collect_retired(void)
             s_snap_pool[s_snap_pool_n].state = o->state;
             s_snap_pool_n++;
             o->res = NULL;
+        } else if (o->kind == OBJ_COLOR && o->res && o->has_rtv && !o->ms &&
+                   o->gw && o->gh &&   /* (none: the full-size FXAA target) */
+                   o->gw <= ENG_RT_POOL_DIM && o->gh <= ENG_RT_POOL_DIM) {
+            eng_rt_pool_keep(o);
+            o->res = NULL;
         }
         RELEASE(o->res);
         RELEASE(o->ms);
@@ -1182,14 +1225,15 @@ static void eng_collect_retired(void)
 }
 
 static void eng_enc_drain(void);
+static u32 s_ms_n = 1;          /* MSAA samples in use: 1, 2, 4, 8 (eng_ms_*) */
 static void eng_obj_release(void* user, u32 handle)
 {
     (void)user;
     EngObj* o = eng_obj(handle);
     if (!o || o->retired) return;
-    /* A target's draws look at `retired` (eng_ms_ok): those recorded so far
-     * are encoded first. Rare; textures and snapshots are not asked. */
-    if (o->kind == OBJ_COLOR || o->kind == OBJ_DEPTH) eng_enc_drain();
+    /* With MSAA a target's draws look at `retired` (eng_ms_ok): those
+     * recorded so far are encoded first. Nothing else reads it. */
+    if (s_ms_n > 1 && (o->kind == OBJ_COLOR || o->kind == OBJ_DEPTH)) eng_enc_drain();
     o->retired = 1;
     /* Any view cut from this object stops being valid with it. */
     for (u32 i = 0; i < s_view_count; i++)
@@ -1478,10 +1522,10 @@ static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
 {
     (void)user;
     if (!s_dev || !data || !bytes) return 0;
+    /* The slot is taken when the data is in: a stage reservation or a page on
+     * the way may submit, and that puts slots on the free list. */
     u32 slot;
-    if (s_buf_free_count) slot = s_buf_free[s_buf_free_count - 1];
-    else if (s_buf_count < ENG_MAX_BUFS) slot = s_buf_count;
-    else return 0;
+    if (!s_buf_free_count && s_buf_count >= ENG_MAX_BUFS) return 0;
     /* D3D12 cannot read the engine's memory in place; it is copied into
      * upload-heap memory and, ownership being ours, freed here. */
     const u32 size = (bytes + 4095u) & ~4095u;
@@ -1494,7 +1538,7 @@ static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
     if (page) {
         _aligned_free(data);
         s_stat_buf++;
-        if (s_buf_free_count) s_buf_free_count--; else s_buf_count++;
+        slot = s_buf_free_count ? s_buf_free[--s_buf_free_count] : s_buf_count++;
         s_buf[slot] = s_vpage[page - 1].res; s_buf_bytes[slot] = bytes; s_buf_retired[slot] = 0;
         s_buf_page[slot] = page; s_buf_off[slot] = off; s_buf_cap[slot] = size;
         return slot + 1;
@@ -1510,16 +1554,15 @@ static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
     }
     if (!b) b = make_buffer(D3D12_HEAP_TYPE_UPLOAD, cap, D3D12_RESOURCE_STATE_GENERIC_READ);
     if (!b) return 0;
-    s_buf_cap[slot] = cap;
     void* m = NULL; D3D12_RANGE nr = {0, 0};
     if (FAILED(CALL(b, Map, 0, &nr, &m))) { RELEASE(b); return 0; }
     memcpy(m, data, bytes);
     CALL(b, Unmap, 0, NULL);
     _aligned_free(data);
     s_stat_buf++;
-    if (s_buf_free_count) s_buf_free_count--; else s_buf_count++;
+    slot = s_buf_free_count ? s_buf_free[--s_buf_free_count] : s_buf_count++;
     s_buf[slot] = b; s_buf_bytes[slot] = bytes; s_buf_retired[slot] = 0;
-    s_buf_page[slot] = 0; s_buf_off[slot] = 0;
+    s_buf_page[slot] = 0; s_buf_off[slot] = 0; s_buf_cap[slot] = cap;
     return slot + 1;
 }
 
@@ -1695,8 +1738,11 @@ static LRESULT CALLBACK eng_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp != HTCAPTION && !(wp >= HTLEFT && wp <= HTBOTTOMRIGHT)) break;
         /* fall through */
     case WM_SYSCOMMAND:
+        /* Alt or F10 alone opens the window menu, whose loop stops the game
+         * and takes its keys. Alt+F4 and Alt+Tab do not come here. */
+        if (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU) return 0;
         if (msg == WM_SYSCOMMAND && (wp & 0xFFF0) != SC_MOVE && (wp & 0xFFF0) != SC_SIZE &&
-            (wp & 0xFFF0) != SC_KEYMENU && (wp & 0xFFF0) != SC_MOUSEMENU) break;
+            (wp & 0xFFF0) != SC_MOUSEMENU) break;
         if (eng_modal_begin(hwnd)) {
             /* A press on the caption: DefWindowProc first waits, taking no
              * other messages, until the mouse moves or about half a second
@@ -1720,6 +1766,9 @@ static int eng_hidden(void)
     static int h = -1; if (h < 0) { const char* e = getenv("RSX_WINDOW_HIDDEN"); h = e && *e && *e != '0'; }
     return h;
 }
+/* A window keeps the size the settings gave it: the swap chain does not
+ * follow a border dragged or the window maximised, which blurred the picture. */
+#define ENG_WS_WINDOW (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
 #define ENG_WS_SHOWN (eng_hidden() ? 0u : WS_VISIBLE)
 #define ENG_SWP_SHOWN (eng_hidden() ? (SWP_NOACTIVATE | SWP_HIDEWINDOW) : SWP_SHOWWINDOW)
 
@@ -1755,12 +1804,12 @@ static HWND eng_create_window(u32 width, u32 height, const char* title)
                                NULL, NULL, GetModuleHandle(NULL), NULL);
     }
     RECT wr = {0, 0, (LONG)width, (LONG)height};
-    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    AdjustWindowRect(&wr, ENG_WS_WINDOW, FALSE);
     /* Where the system would put it, unless a launcher said which display. */
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
     if (getenv("RSX_WINDOW_AT")) eng_centred(wr.right - wr.left, wr.bottom - wr.top, &x, &y);
     return CreateWindowExA(0, "ps3recomp_d3d12_engine", title ? title : "ps3recomp (D3D12)",
-                           WS_OVERLAPPEDWINDOW | ENG_WS_SHOWN, x, y,
+                           ENG_WS_WINDOW | ENG_WS_SHOWN, x, y,
                            wr.right - wr.left, wr.bottom - wr.top,
                            NULL, NULL, GetModuleHandle(NULL), NULL);
 }
@@ -2210,10 +2259,12 @@ static void pso_build(const EngPsoRec* rec)
 }
 
 int rsx_draw_engine_builds_open(void);   /* rsx_draw_engine.c */
+void rsx_use_every_core(void);           /* rsx_draw_engine.c */
 static DWORD WINAPI pso_prewarm_worker(LPVOID arg)
 {
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    rsx_use_every_core();
     for (;;) {
         /* What a scene on the screen is waiting for goes first: the driver builds a few at a time, whoever asks. */
         while (!s_pso_quit && rsx_draw_engine_builds_open()) Sleep(4);
@@ -2451,6 +2502,51 @@ static void eng_hdr_levels(const EngHdrDisplay* d)
 
 /* ---- device ---------------------------------------------------------------- */
 
+/* How long a frame waits for its turn: a refresh and a half of the display
+ * the window is on, and one more with one frame queued, where a single
+ * missed refresh would otherwise be a frame not shown. */
+static void eng_latency_ms(void)
+{
+    MONITORINFOEXW mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
+    DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+    s_lat_hz = 60;
+    if (GetMonitorInfoW(MonitorFromWindow(s_hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO*)&mi) &&
+        EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24) s_lat_hz = dm.dmDisplayFrequency;
+    s_lat_ms = (s_lat_frames == 1 ? 2500u : 1500u) / s_lat_hz + 1;
+}
+
+/* Whether the display has room for this frame. With vsync it sets the pace:
+ * wait for it, but only while it keeps up. After a skipped frame, just look. */
+static int eng_present_turn(void)
+{
+    static int late;
+    if (s_headless || !s_lat_wait) return 1;
+    LARGE_INTEGER t0, t1, qf;
+    QueryPerformanceCounter(&t0);
+    const int was = late;
+    late = WaitForSingleObject(s_lat_wait, s_vsync && !was ? s_lat_ms : 0) != WAIT_OBJECT_0;
+    if (late) s_presents_skipped++;
+    if (!s_vsync || s_lat_frames != 1) return !late;
+    /* Four turns within a second that took clearly more than a refresh: the
+     * GPU or the compositor needs the second frame of the queue. Until the
+     * next swap chain. The looks after a skipped frame belong to the same
+     * stall: a long one still counts once. */
+    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&qf);
+    const double now = (double)t1.QuadPart / (double)qf.QuadPart, took = (double)(t1.QuadPart - t0.QuadPart) / (double)qf.QuadPart;
+    static double at[4]; static u32 n;
+    if (late ? !was : took * (double)s_lat_hz > 1.3) {
+        at[n++ % 4] = now;
+        if (n >= 4 && now - at[n % 4] < 1.0) {
+            n = 0;
+            s_lat_frames = 2;
+            CALL(s_swap, SetMaximumFrameLatency, 2);
+            eng_latency_ms();
+            fprintf(stderr, "[RSX d3d12] the display misses its turns with one frame queued: two from here on\n");
+        }
+    }
+    return !late;
+}
+
 /* The swap chain over s_hwnd at s_win_w x s_win_h for s_display: flip
  * model, three buffers; tearing allowed whenever the system supports it
  * outside exclusive full screen, so v-sync can be switched off while
@@ -2525,14 +2621,12 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
     RELEASE(sc1);
     if (FAILED(hr)) return -1;
     if (sd.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
-        CALL(s_swap, SetMaximumFrameLatency, 2);
+        const char* e = getenv("RSX_FRAME_LATENCY");
+        const int n = e ? atoi(e) : 0;
+        s_lat_frames = n == 1 || n == 2 ? n : s_vsync ? 1 : 2;
+        CALL(s_swap, SetMaximumFrameLatency, (UINT)s_lat_frames);
         s_lat_wait = CALL0(s_swap, GetFrameLatencyWaitableObject);
-        MONITORINFOEXW mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
-        DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
-        DWORD hz = 60;
-        if (GetMonitorInfoW(MonitorFromWindow(s_hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO*)&mi) &&
-            EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24) hz = dm.dmDisplayFrequency;
-        s_lat_ms = 1500 / hz + 1;
+        eng_latency_ms();
     }
     /* FSR_FG=1: AMD's frame generation swap chain in place of this one (not in exclusive full screen). */
     if (s_display != DISP_FULLSCREEN && rsx_dlss_wrap_swapchain((void**)&s_swap, s_queue, s_win_w, s_win_h) < 0) return -1;
@@ -2860,6 +2954,7 @@ static void eng_shutdown(void* user)
     s_vs_cb_seq = ~0u; s_vis_npending = 0; s_fallback_n = 0;
     for (u32 i = 0; i < s_snap_pool_n; i++) RELEASE(s_snap_pool[i].res);
     s_snap_pool_n = 0;
+    eng_rt_pool_empty();
     s_active = 0;
 }
 
@@ -2964,16 +3059,31 @@ static u32 eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     const float fx = eng_target_fx(w, h, shadow);
     const u32 sw = fx != 1.0f ? sc_dimf(w, fx) : w, sh = fx != 1.0f ? sc_dimf(h, fx) : h;
     D3D12_CLEAR_VALUE cv = {0}; cv.Format = df;
-    ID3D12Resource* t = make_texture(df, sw, sh, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                                     D3D12_RESOURCE_STATE_RENDER_TARGET, &cv);
-    const u32 handle = eng_obj_add(t, OBJ_COLOR, df, sw, sh, 1, 1, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    s_stat_rt++;
+    D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    ID3D12Resource* t = NULL;
+    /* (one kept has a picture in it and needs the clear below) */
+    for (u32 i = s_rt_pool_n; !t && i-- > 0 && s_rec_count < ENG_MAX_RECORDS;)
+        if (s_rt_pool[i].fmt == df && s_rt_pool[i].w == sw && s_rt_pool[i].h == sh) {
+            t = s_rt_pool[i].res; st = s_rt_pool[i].state;
+            eng_rt_pool_drop(i);
+        }
+    const int kept = t != NULL;
+    if (!t) {
+        t = make_texture(df, sw, sh, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, st, &cv);
+        s_stat_rt++;
+    }
+    const u32 handle = eng_obj_add(t, OBJ_COLOR, df, sw, sh, 1, 1, st);
     if (!handle) return 0;
     s_obj[handle - 1].gw = w; s_obj[handle - 1].gh = h;
     s_obj[handle - 1].shadow = shadow;
     eng_write_srv(handle, t, df, 1, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
     CALL(s_dev, CreateRenderTargetView, t, NULL, obj_rtv(handle));
     s_obj[handle - 1].has_rtv = 1;
+    if (kept) {
+        EngRecord* r = eng_rec_new();
+        memset(r, 0, sizeof *r);   /* to 0, as a new resource is */
+        r->kind = ENG_REC_CLEAR_COLOR; r->rt[0] = handle; r->nrt = 1;
+    }
     /* A 16-bit target (RSX_RT_16BIT) is seeded from R,G,B,A byte rows. */
     u16* wide = NULL;
     if (seed && seed_row_bytes && df == DXGI_FORMAT_R16G16B16A16_UNORM) {
@@ -3012,9 +3122,18 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     (void)user;
     EngObj* o = eng_obj(surface);
     if (!o || !o->res) return 0;
-    for (u32 i = 0; i < s_view_count; i++)
-        if (s_view[i].surface == surface && s_view[i].remap == remap && s_view[i].format == rsx_format)
+    /* Asked for by every draw that samples a target: where in the table a
+     * view was found last, looked at first (entries move: compared again). */
+    static u16 at[1024];
+    u16* const hint = &at[(((u64)surface << 40 ^ (u64)rsx_format << 32 ^ remap) * 0x9E3779B97F4A7C15ull) >> 54];
+    for (u32 n = 0; n <= s_view_count; n++) {
+        const u32 i = n ? n - 1u : *hint;
+        if (i >= s_view_count) continue;
+        if (s_view[i].surface == surface && s_view[i].remap == remap && s_view[i].format == rsx_format) {
+            *hint = (u16)i;
             return s_view[i].view;
+        }
+    }
     if (s_view_count >= ENG_MAX_VIEWS) return 0;
     const u32 handle = eng_obj_add(NULL, OBJ_VIEW, o->fmt, o->w, o->h, 1, 1, o->state);
     if (!handle) return 0;
@@ -3058,15 +3177,28 @@ static u32 eng_depth_target_create(void* user, u32 w, u32 h)
 }
 
 /* A depth target for a draw pass whose guest never declared a zeta: every
- * pipeline declares the depth format, so a pass always needs one bound. */
+ * pipeline declares the depth format, so a pass always needs one bound. One
+ * of the pass's size, or with the table full any that covers it. The encoder
+ * calls this, and releasing is the walker's: the table only grows. */
 static u32 eng_fallback_depth(u32 w, u32 h)
 {
+    u32 larger = 0, mw = w, mh = h;
     for (u32 i = 0; i < s_fallback_n; i++) {
-        EngObj* o = eng_obj(s_fallback_depth[i]);
-        if (o && o->w == w && o->h == h) return s_fallback_depth[i];
+        const EngObj* o = eng_obj(s_fallback_depth[i]);
+        if (!o) continue;
+        if (o->w == w && o->h == h) return s_fallback_depth[i];
+        if (o->w >= w && o->h >= h) larger = s_fallback_depth[i];
+        if (o->w > mw) mw = o->w;
+        if (o->h > mh) mh = o->h;
+    }
+    const int full = s_fallback_n >= sizeof s_fallback_depth / sizeof s_fallback_depth[0];
+    if (full && larger) return larger;
+    if (full) {   /* covers all of them, and rounded up: only a few are ever made here */
+        for (w = 1; w < mw; w *= 2) {}
+        for (h = 1; h < mh; h *= 2) {}
     }
     const u32 d = eng_depth_target_create_host(w, h, w, h);   /* w, h are host pixels here */
-    if (d && s_fallback_n < 8) s_fallback_depth[s_fallback_n++] = d;
+    if (d) s_fallback_depth[full ? 0 : s_fallback_n++] = d;
     return d;
 }
 
@@ -3289,7 +3421,11 @@ static ID3DBlob* eng_shader(const char* hlsl, int stage, const char* what)
             RELEASE(blob);
             return b;
         }
-    if (s_blob_count >= ENG_MAX_BLOBS) { ReleaseSRWLockExclusive(&s_blob_lock); RELEASE(blob); return NULL; }
+    if (s_blob_count >= ENG_MAX_BLOBS) {
+        static int said;
+        if (!said) { said = 1; fprintf(stderr, "[rsx engine/d3d12] shader table full (%u): new programs are NOT drawn\n", s_blob_count); }
+        ReleaseSRWLockExclusive(&s_blob_lock); RELEASE(blob); return NULL;
+    }
     s_blob[s_blob_count].hash = hash;
     s_blob[s_blob_count].blob = blob;
     s_blob_count++;
@@ -3297,25 +3433,33 @@ static ID3DBlob* eng_shader(const char* hlsl, int stage, const char* what)
     return blob;
 }
 
+/* A decompiled program's constant block ends in fp_alpha, of which the draw
+ * engine leaves w at 0. */
+static int eng_fp_has_alpha(const char* ps_hlsl) { return strstr(ps_hlsl, "    float4 fp_alpha;\n};\n") != NULL; }
+
 /* A fragment program at the current internal resolution. */
 static ID3DBlob* eng_fp_blob(const char* ps_hlsl)
 {
     /* With the internal resolution raised, a fragment program's WPOS (the
      * decompiler's `input.position`) arrives in host pixels; the title
      * computes screen UVs and offsets from it in its own. Divide it back:
-     * every use of the input is wrapped, and the text is what the shader
-     * cache is keyed on, so the two builds never collide. */
+     * every use of the input is wrapped. The divisor is fp_alpha.w, set for
+     * the target each draw goes to (eng_bind_ps_constants), so one build
+     * serves every scale; a text without the block carries it as a constant,
+     * and as the text is what the shader cache is keyed on, its builds never
+     * collide. */
     ID3DBlob* ps = NULL;
-    const char* wp = (s_scale != 1.0f) ? strstr(ps_hlsl, "input.position") : NULL;
+    const int data = eng_fp_has_alpha(ps_hlsl);
+    const char* wp = (data || s_scale != 1.0f) ? strstr(ps_hlsl, "input.position") : NULL;
     if (wp) {
         const char* needle = "input.position";
-        const char* repl = "(input.position*RSX_WPOS)";
+        const char* repl = data ? "(input.position*float4(fp_alpha.ww, 1.0, 1.0))" : "(input.position*RSX_WPOS)";
         const size_t nl = strlen(needle), rl = strlen(repl), src_len = strlen(ps_hlsl);
         size_t n = 0;
         for (const char* q = wp; (q = strstr(q, needle)) != NULL; q += nl) n++;
-        char head[96];
-        snprintf(head, sizeof head, "static const float4 RSX_WPOS = float4(%.8f, %.8f, 1.0, 1.0);\n",
-                 1.0 / (double)s_scale, 1.0 / (double)s_scale);
+        char head[96] = "";
+        if (!data) snprintf(head, sizeof head, "static const float4 RSX_WPOS = float4(%.8f, %.8f, 1.0, 1.0);\n",
+                            1.0 / (double)s_scale, 1.0 / (double)s_scale);
         char* text = (char*)malloc(src_len + n * (rl - nl) + strlen(head) + 1);
         if (text) {
             char* d = text + sprintf(text, "%s", head);
@@ -3329,6 +3473,7 @@ static ID3DBlob* eng_fp_blob(const char* ps_hlsl)
             ps = eng_shader(text, 1, "fp");
             free(text);
         }
+        if (data) return ps;
     }
     if (!ps) ps = eng_shader(ps_hlsl, 1, "fp");
     return ps;
@@ -3364,8 +3509,12 @@ static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* vs
     if (!s_dev || !vertex_stride || !vs || !ps) return 0;
     if (!rt_count) rt_count = 1;
     if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
-    if (s_pipe_count >= ENG_MAX_PIPES) return 0;
-    const int wp = strstr(ps_hlsl, "input.position") != NULL;
+    if (s_pipe_count >= ENG_MAX_PIPES) {
+        static int said;
+        if (!said) { said = 1; fprintf(stderr, "[rsx engine/d3d12] pipeline table full (%u): new pipelines are NOT drawn\n", s_pipe_count); }
+        return 0;
+    }
+    const int wp = !eng_fp_has_alpha(ps_hlsl) && strstr(ps_hlsl, "input.position") != NULL;
 
     EngPipeline* p = &s_pipe[s_pipe_count];
     memset(p, 0, sizeof *p);
@@ -3456,6 +3605,7 @@ static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* vs
 /* The engine may build pipelines on a worker thread as well as the walker;
  * the blob cache and the table are shared, so one at a time. */
 static ID3D12PipelineState* eng_pso(u32 pipeline, int cls);   /* below */
+static ID3D12PipelineState* eng_pso_ms(u32 pipeline, int cls);
 static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
                                const rsx_be_render_state* rs,
                                const rsx_vertex_layout_plan* layout,
@@ -3478,7 +3628,12 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
      * rare, are still built on first use. RSX_PSO_PREWARM=0: all on first use. */
     { static int warm = -1;
       if (warm < 0) { const char* e = getenv("RSX_PSO_PREWARM"); warm = !(e && e[0] == '0'); }
-      if (h && warm) eng_pso(h, 2); }
+      if (h && warm) {
+          eng_pso(h, 2);
+          /* With MSAA a draw of the scene takes that build (eng_encode_draw). */
+          const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d = &s_pipe[h - 1].desc;
+          if (s_ms_n > 1 && d->DepthStencilState.DepthEnable) eng_pso_ms(h, 2);
+      } }
     return h;
 }
 
@@ -3738,6 +3893,12 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
     (void)user;
     if (!eng_stage_copy(data, bytes, &s_pending.ps_cb_off)) bytes = 0;
     s_pending.ps_cb_bytes = bytes;
+    if (bytes < 16u) return;
+    /* fp_alpha.w, the block's last lane: what WPOS is multiplied by
+     * (eng_fp_blob), by the rule of eng_encode_draw. The targets are bound. */
+    const float fx = eng_obj_fx(s_pending.nrt ? s_pending.rt[0] : s_pending.depth);
+    const float k = fx != 1.0f && fx == s_scale ? 1.0f / s_scale : 1.0f;
+    memcpy(eng_stage_ptr(s_pending.ps_cb_off) + bytes - 4u, &k, sizeof k);
 }
 static void eng_bind_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
@@ -4340,7 +4501,6 @@ static void eng_gpu_idle(void)
  * sample (ps_depth_ms). A pass without depth into a target with a twin
  * draws single-sampled and marks the twin stale; the next 3D pass refreshes
  * it from the resolved one. Occlusion counts are divided by the samples. */
-static u32 s_ms_n = 1;          /* samples in use: 1, 2, 4, 8 */
 static ID3D12GraphicsCommandList1* s_list1;   /* ResolveSubresourceRegion */
 static u32 s_ms_open[64]; static u32 s_ms_open_n;   /* twins with draws not yet resolved */
 static int eng_ms_want(void)
@@ -4727,18 +4887,20 @@ static void eng_ms_apply(int want)
         o->zc_flags = 0;   /* (a setting changed: the frame's own clear comes again) */
     }
     s_ms_open_n = 0;
+    u32 n = (u32)want;
+    while (n > 1 && !(eng_ms_format_ok(DXGI_FORMAT_R8G8B8A8_UNORM, n) && eng_ms_format_ok(DXGI_FORMAT_R16G16B16A16_FLOAT, n) &&
+                      eng_ms_format_ok(DXGI_FORMAT_R16G16B16A16_UNORM, n) &&
+                      eng_ms_format_ok(ENG_DEPTH_FMT, n))) n >>= 1;
+    /* The count changes with the builds dropped: a build thread at one of
+     * the old count finds that under the same lock (eng_pso_ms). */
     AcquireSRWLockExclusive(&s_pipe_lock);
     for (u32 i = 0; i < s_pipe_count; i++)
         for (int c = 0; c < 3; c++) {
             RELEASE(s_pipe[i].psoms[c]); s_pipe[i].failedms[c] = 0;
             RELEASE(s_pipe[i].copy_pso_ms[c]); s_pipe[i].copy_failed_ms[c] = 0;
         }
-    ReleaseSRWLockExclusive(&s_pipe_lock);
-    u32 n = (u32)want;
-    while (n > 1 && !(eng_ms_format_ok(DXGI_FORMAT_R8G8B8A8_UNORM, n) && eng_ms_format_ok(DXGI_FORMAT_R16G16B16A16_FLOAT, n) &&
-                      eng_ms_format_ok(DXGI_FORMAT_R16G16B16A16_UNORM, n) &&
-                      eng_ms_format_ok(ENG_DEPTH_FMT, n))) n >>= 1;
     s_ms_n = n ? n : 1;
+    ReleaseSRWLockExclusive(&s_pipe_lock);
     RELEASE(s_snap_copy_ms_ps);
     if (s_ms_n > 1) {
         char src[512];
@@ -5033,6 +5195,7 @@ static int s_cp_thread_started;
 static DWORD WINAPI eng_copy_pso_worker(LPVOID arg)
 {
     (void)arg;
+    rsx_use_every_core();
     for (;;) {
         AcquireSRWLockExclusive(&s_cp_lock);
         while (s_cp_head == s_cp_tail) SleepConditionVariableSRW(&s_cp_cv, &s_cp_lock, INFINITE, 0);
@@ -5711,9 +5874,10 @@ static void eng_batch_submit(void)
  * it only fills slots no record in flight names and frees them by the fence
  * of the batch that may (known before the batch is submitted). Where the
  * walker needs the list -- a present, a readback, resources made again -- it
- * drains the encoder first. Not used while the scene is drawn at another
- * size than the frame (an upscaler): that code makes and releases objects as
- * it encodes, and reads the draw engine's view. */
+ * drains the encoder first; and before a setting the encoding reads changes
+ * (the scale), it submits what is recorded. Not used while the scene is
+ * drawn at another size than the frame (an upscaler): that code makes and
+ * releases objects as it encodes, and reads the draw engine's view. */
 #define ENG_PUB 16u
 static __declspec(align(64)) volatile LONG s_tick;     /* bumped by the walker when there is work */
 static __declspec(align(64)) volatile LONG s_tock;     /* the last of those the encoder is done with */
@@ -5799,9 +5963,9 @@ static int eng_enc_wanted(void)
         const char* e = getenv("RSX_ENCODE_THREAD");
         g_rsx_encode_thread = e && *e && *e != '0';
     }
-    /* ps3recomp-ce: not while the scene is drawn at another scale, nor with the DLSS / FSR hooks
-     * (rsx_dlss.cpp makes its motion target and runs on the list as it encodes). */
-    return g_rsx_encode_thread && s_ready && s_scale == 1.0f && !rsx_dlss_hooks_on();
+    /* ps3recomp-ce: not with the DLSS / FSR hooks (rsx_dlss.cpp makes its motion target and
+     * runs on the list as it encodes). */
+    return g_rsx_encode_thread && s_ready && !rsx_dlss_hooks_on();
 }
 /* The records so far, to the encoder. */
 static void eng_enc_publish(void)
@@ -6172,13 +6336,17 @@ static int eng_read_vsync(void)
 
 /* g_rsx_display_reload (rsx_draw_engine.c): the settings page changed
  * RSX_VSYNC / RSX_DISPLAY / RSX_WINDOW / RSX_SCALE / RSX_HDR*. Picked up by the message pump, on
- * the thread that owns the window and presents. V-sync alone is the next
- * present's interval; a new mode or size drains the GPU, restyles the
- * window and makes a new swap chain (a frame or two of black). */
+ * the thread that owns the window and presents. A new mode or size, or
+ * v-sync with a frame queue of our own (s_lat_frames), drains the GPU, restyles
+ * the window and makes a new swap chain (a frame or two of black). */
 static void eng_rescale(void);   /* below */
 static void eng_display_reload(void)
 {
     g_rsx_display_reload = 0;
+    /* What is recorded was recorded for the settings as they are, and the
+     * encoder reads them: it is all encoded and submitted first. */
+    if (s_rec_count) eng_submit(0, 1);
+    eng_enc_settle();
     const EngDisplayMode od = s_display;
     const u32 ow = s_win_w, oh = s_win_h;
     const RECT om = s_mon_rect;
@@ -6199,21 +6367,24 @@ static void eng_display_reload(void)
     if (s_vsync != ov) fprintf(stderr, "[RSX d3d12] vsync %d\n", s_vsync);
     /* on another display now (a windowed window keeps its place) */
     const int moved = s_display != DISP_WINDOWED && (om.left != s_mon_rect.left || om.top != s_mon_rect.top);
-    if (s_display == od && s_win_w == ow && s_win_h == oh && !hdr_new && !moved) return;
+    /* v-sync and the frames queued for the display go together (s_lat_frames);
+     * a queue already made can be lengthened but not cleanly shortened */
+    const int queue_new = s_vsync != ov && s_lat_wait;
+    if (s_display == od && s_win_w == ow && s_win_h == oh && !hdr_new && !moved && !queue_new) return;
     eng_gpu_idle();
     const EngDisplayMode nd = s_display;
     s_display = od;
     eng_swapchain_release();
     s_display = nd;
     if (s_display == od && s_win_w == ow && s_win_h == oh && !moved) {
-        /* HDR alone: the window stays as it is */
+        /* HDR or the queue alone: the window stays as it is */
     } else if (s_display == DISP_WINDOWED) {
         RECT wr = {0, 0, (LONG)s_win_w, (LONG)s_win_h};
-        AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+        AdjustWindowRect(&wr, ENG_WS_WINDOW, FALSE);
         const int w = wr.right - wr.left, h = wr.bottom - wr.top;
         int x, y;
         eng_centred(w, h, &x, &y);
-        SetWindowLongPtrA(s_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | ENG_WS_SHOWN);
+        SetWindowLongPtrA(s_hwnd, GWL_STYLE, ENG_WS_WINDOW | ENG_WS_SHOWN);
         SetWindowPos(s_hwnd, HWND_NOTOPMOST, x, y, w, h, SWP_FRAMECHANGED | ENG_SWP_SHOWN);
     } else {
         SetWindowLongPtrA(s_hwnd, GWL_STYLE, WS_POPUP | ENG_WS_SHOWN);
@@ -6233,9 +6404,9 @@ static void eng_display_reload(void)
 /* RSX_SCALE changed while running (the reload below). With the GPU idle:
  * every colour and depth target at the internal resolution is made again at
  * the new one under the same handle (the views cut from it pointed at the
- * new resource), the pipelines whose fragment program reads WPOS get that
- * program rebuilt for the new divisor, and the pools of host-sized
- * scratch targets are emptied. The targets come back empty: the title draws
+ * new resource), the few pipelines with the WPOS divisor in their text
+ * (EngPipeline.ps_plain) get that program rebuilt, and the pools of
+ * host-sized scratch targets are emptied. The targets come back empty: the title draws
  * nearly all of them every frame, so this is a frame or two of black. */
 static void eng_rescale(void)
 {
@@ -6252,14 +6423,25 @@ static void eng_rescale(void)
         p->ps = ps;
         p->desc.PS.pShaderBytecode = CALL0(ps, GetBufferPointer);
         p->desc.PS.BytecodeLength = CALL0(ps, GetBufferSize);
-        for (int c = 0; c < 3; c++) { RELEASE(p->pso[c]); p->failed[c] = 0; RELEASE(p->psoh[c]); p->failedh[c] = 0; }
+        for (int c = 0; c < 3; c++) {
+            RELEASE(p->pso[c]); p->failed[c] = 0;
+            RELEASE(p->psoh[c]); p->failedh[c] = 0;
+            RELEASE(p->psoms[c]); p->failedms[c] = 0;
+        }
         np++;
     }
     ReleaseSRWLockExclusive(&s_pipe_lock);
+    if (np) {   /* the polygon-offset builds hold the old program too */
+        AcquireSRWLockExclusive(&s_bias_lock);
+        for (u32 i = 0; i < s_bias_pso_n; i++) RELEASE(s_bias_pso[i].pso);
+        s_bias_pso_n = 0;
+        ReleaseSRWLockExclusive(&s_bias_lock);
+    }
     for (u32 i = 0; i < s_fallback_n; i++) eng_obj_release(NULL, s_fallback_depth[i]);
     s_fallback_n = 0;
     for (u32 i = 0; i < s_snap_pool_n; i++) RELEASE(s_snap_pool[i].res);
     s_snap_pool_n = 0;
+    eng_rt_pool_empty();
     u32 nt = 0;
     for (u32 i = 0; i < s_obj_count; i++) {
         EngObj* o = &s_obj[i];
@@ -6275,7 +6457,7 @@ static void eng_rescale(void)
         RELEASE(o->res);
         RELEASE(o->ms);   /* made again at its next MSAA pass */
         if (s_plane && s_plane_surface == h) { RELEASE(s_plane); s_plane_w = s_plane_h = s_plane_surface = 0; }
-        o->ms_dirty = o->ms_stale = 0;
+        o->ms_dirty = o->ms_stale = o->ms_znewer = 0;
         o->zc_flags = 0;
         D3D12_CLEAR_VALUE cv = {0};
         if (o->kind == OBJ_COLOR) {
@@ -6506,12 +6688,7 @@ static void eng_submit(u32 present_surface, int wait)
     u32 bbi = 0; int windowed = 0;
     if (present_surface) {
         EngObj* src = eng_owner(present_surface);
-        /* With vsync the display sets the pace: wait for it, but only while it
-         * keeps up. After a skipped frame, just look. */
-        static int late;
-        const int ready = s_headless || !s_lat_wait || WaitForSingleObject(s_lat_wait, s_vsync && !late ? s_lat_ms : 0) == WAIT_OBJECT_0;
-        late = !ready;
-        if (!ready) s_presents_skipped++;
+        const int ready = eng_present_turn();
         if (src && s_blit_pso && ready) {
             ID3D12Resource* dst; D3D12_CPU_DESCRIPTOR_HANDLE rtv;
             D3D12_RESOURCE_STATES before;
@@ -6787,6 +6964,9 @@ static ID3D12GraphicsCommandList* s_arb_list; static u64 s_arb_clock;
 static int eng_readback_async(void* user, u32 surface, u32 gw, u32 gh, void* out, u32 out_pitch)
 {
     (void)user;
+    /* After a frame that was not presented the encoder may still be at its
+     * list, and the list, the states and the queue's fence are its own. */
+    eng_enc_drain();
     EngObj* o = eng_owner(surface);
     if (!o || !out || !gw || !gh || !s_ready || s_list_open || s_nbar || o->zc_flags || (o->ms && o->ms_dirty))
         return 0;   /* (a pending clear, or a twin's draws not resolved since RSX_MS_CARRY: the synchronous path's) */
@@ -6816,12 +6996,13 @@ static int eng_readback_async(void* user, u32 surface, u32 gw, u32 gh, void* out
             D3D12_RANGE wr = {0, 0}; CALL(a->buf[best], Unmap, 0, &wr);
             got = 1;
         }
-        for (int k = 0; k < ENG_ARB_RING; k++)   /* that one and anything older are spent */
-            if (a->fence[k] && a->fence[k] <= a->fence[best]) a->fence[k] = 0;
+        for (int k = 0; k < ENG_ARB_RING; k++)   /* anything older is spent; that one is handed out until a newer is done */
+            if (a->fence[k] && a->fence[k] < a->fence[best]) a->fence[k] = 0;
     }
-    /* 2. Queue this frame's copy, unless its ring entry or the allocator is still busy (never wait). */
+    /* 2. Queue this frame's copy, unless its ring entry or the allocator is still busy (never wait),
+     * or the entry holds the only finished copy. */
     const u32 k = a->next;
-    if (a->fence[k] && !fence_done(a->fence[k])) return got;
+    if (a->fence[k] && (k == (u32)best || !fence_done(a->fence[k]))) return got;
     const u32 ai = s_arb_ai;
     if (!fence_done(s_arb_alloc_fence[ai])) return got;
     if (!s_arb_alloc[ai] && FAILED(CALL(s_dev, CreateCommandAllocator, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void**)&s_arb_alloc[ai])))
@@ -6961,6 +7142,8 @@ static void eng_present(void* user, u32 surface)
                   s_obj_count, s_obj_free_count, n, s_stat_tex, s_stat_rt, s_stat_snap, s_stat_snap_reused, s_snap_pool_n, s_stat_buf);
           s_stat_tex = s_stat_rt = s_stat_snap = s_stat_snap_reused = s_stat_buf = 0; } }
     if (!eng_owner(surface)) { eng_submit(0, 0); return; }
+    /* The GPU draws the frame while the present waits for the display. */
+    if (s_vsync && s_lat_wait) eng_submit(0, 0);
     eng_submit(surface, 0);
     /* The frame grab shows what was presented: after FXAA when it is on. */
     eng_dump_frame(rsx_aa_mode() == 1 && s_aa_obj && !s_headless ? s_aa_obj : surface);
@@ -7047,7 +7230,12 @@ static void eng_release_device(void)
     if (s_lat_wait) { CloseHandle(s_lat_wait); s_lat_wait = NULL; }
     RELEASE(s_backbuf_rtv_heap); RELEASE(s_offscreen); RELEASE(s_swap);
     RELEASE(s_queue); RELEASE(s_dev);
-    if (s_hwnd) { DestroyWindow(s_hwnd); s_hwnd = NULL; }
+    if (s_hwnd) {
+        DestroyWindow(s_hwnd); s_hwnd = NULL;
+        /* its WM_QUIT: left in the queue it closes the next message box or window at once */
+        MSG m;
+        while (PeekMessageA(&m, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
+    }
     s_ready = 0;
 }
 
@@ -7085,7 +7273,7 @@ int rsx_d3d12_engine_init(u32 width, u32 height, const char* title)
         if (!s_hwnd) { fprintf(stderr, "[RSX d3d12] window creation failed\n"); rsx_draw_engine_set_backend(NULL); return -1; }
     }
     if (eng_init_device(s_win_w, s_win_h) != 0) {
-        fprintf(stderr, "[RSX d3d12] device initialisation failed; falling back to the vtable path\n");
+        fprintf(stderr, "[RSX d3d12] device initialisation failed\n");
         eng_release_device();
         rsx_draw_engine_set_backend(NULL);
         return -1;
@@ -7140,12 +7328,31 @@ static void eng_hdr_poll(void)
     }
 }
 
+/* The device is gone (a driver reset, a graphics card taken away) and nothing
+ * is drawn any more: say so, once, instead of leaving the last picture up. */
+static void eng_say_lost(void)
+{
+    static int said;
+    if (said) return;
+    said = 1;
+    fprintf(stderr, "[RSX d3d12] the graphics device was lost (0x%08lX): ending\n",
+            s_dev ? (long)CALL0(s_dev, GetDeviceRemovedReason) : 0L);
+    if (eng_hidden()) return;
+    if (s_swap && s_display == DISP_FULLSCREEN) CALL(s_swap, SetFullscreenState, FALSE, NULL);
+    char title[128] = "";
+    GetWindowTextA(s_hwnd, title, sizeof title);
+    MessageBoxA(NULL, "The graphics device stopped responding, and the game cannot go on.\n\nPlease start it again.",
+                title, MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+}
+
 int rsx_d3d12_engine_pump_messages(void)
 {
     if (s_headless) return 0;
+    if (s_active && !s_ready) { eng_say_lost(); return -1; }
     if (s_ready && s_swap) eng_hdr_poll();
     if (s_moved && s_ready && s_swap) {
         s_moved = 0;
+        if (s_lat_wait) eng_latency_ms();   /* another display, or this one at another rate */
         if (s_display != DISP_WINDOWED && !IsIconic(s_hwnd)) {
             RECT rc;
             eng_monitor(&rc);
