@@ -10,7 +10,7 @@ enum LairSetting {
     /* camera and flight */
     S_CAMERA, S_CONTROLS,                                  /* 0 the original's, 1 enhanced */
     S_LOOK_SPEED, S_LOOK_DIST, S_LOOK_BACK, S_INVERT_LOOK, S_TURN_SPEED, S_INVERT_FLY, S_AUTO_LEVEL, S_MOUSE_STEER,
-    S_LOCK_MODE, S_LOCK_VIEW, S_LOCK_STEER,
+    S_LOCK_MODE, S_LOCK_VIEW, S_LOCK_STEER, S_SHAKE,
     /* controls */
     S_RUMBLE, S_DEADZONE, S_CURVE, S_MOUSE_SPEED,
     /* sound and system */

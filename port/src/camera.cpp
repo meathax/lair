@@ -269,6 +269,9 @@ static V3 body_shift(ppu_context* ctx, uint32_t c, V3 pos, V3 u, V3 f)
     return n > slack && n < 45 ? o * (1 - slack / n) : V3{ 0, 0, 0 };
 }
 
+static float s_jolt, s_jolted;
+void lair_camera_jolt(float angle) { if (angle > s_jolt) { s_jolt = angle; s_jolted = 0; } }
+
 static void flight(ppu_context* ctx, uint32_t cam)
 {
     const uint32_t c = s.ctl, geo = g_r32(c + 0x80); const float dt = clampf(s.dt, .001f, .1f);
@@ -349,10 +352,13 @@ static void flight(ppu_context* ctx, uint32_t cam)
 
     s.cam = cam; memcpy(s.kept, vm_base + cam + 0x160, sizeof s.kept); s.kept_fov = g_rf(cam + 0x148);
     y += s.ahead_y.v; p = clampf(p + s.ahead_p.v, -1.45f, 1.45f);
+    s.see = { sinf(y) * cosf(p), -sinf(p), cosf(y) * cosf(p) };            /* without the shaking, which is nobody's aim */
+    s_jolted += dt; if ((s_jolt *= expf(-dt * 8)) < .0005f) s_jolt = 0;
+    y += s_jolt * .5f * sinf(s_jolted * 71 + 1); p += s_jolt * cosf(s_jolted * 57);
     right = { cosf(y), 0, -sinf(y) }; fwd = { sinf(y) * cosf(p), -sinf(p), cosf(y) * cosf(p) }; up = cross(fwd, right);
     g_put(cam + 0x160, right * cr + up * sr); g_put(cam + 0x170, up * cr - right * sr); g_put(cam + 0x180, fwd); g_put(cam + 0x190, at);
     g_wf(cam + 0x148, s.fov.v + s.kick.v);
-    s.drawn = GetTickCount64(); s.eye = at; s.see = fwd;
+    s.drawn = GetTickCount64(); s.eye = at;
 #ifdef LAIR_DEV
     if (TUNE("clog", 0) == 3) {                                       /* every frame, for scripts/camlog.py */
         { const V3 d = s.at - at; printf("[off] t %llu st %u side %.1f high %.1f far %.1f | body %.1f %.1f %.1f moved %.1f %.1f %.1f v %.0f ccc %X dt %.0f rider %.1f %.1f %.1f view %.0f\n", GetTickCount64() % 1000000, state, dot(d, right), dot(d, up), dot(d, fwd), s.body[0].v, s.body[1].v, s.body[2].v, moved.x, moved.y, moved.z, speed, g_r32(c + 0xCCC), dt * 1000, s_rider.x, s_rider.y, s_rider.z, wrap(y - yaw) * 57.3f); }

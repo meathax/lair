@@ -56,6 +56,7 @@ const SettingDef lair_setting_defs[S_COUNT] = {
     { "lock_on_toggle", 0, 0, 1, 1, "Lock-On", "Hold: locked while you hold the button. Toggle: a press locks on, another lets go.", n_hold_toggle },
     { "lock_on_camera", 1, 0, 1, 1, "Lock-On Camera", "The camera keeps the locked target in view. With the Enhanced controls, flick the right stick to change targets.", n_off_on },
     { "lock_on_steering", 1, 0, 1, 1, "Lock-On Steering", "The dragon turns towards the locked target by itself while you leave the stick alone.", n_off_on },
+    { "camera_shake", 100, 0, 100, 25, "Camera Shake", "How much the view shakes for a moment when you are hit.", nullptr, "%d%%" },
 
     { "rumble", 100, 0, 100, 10, "Vibration", "The strength of the controller's motors.", nullptr, "%d%%" },
     { "stick_dead_zone", 10, 0, 40, 1, "Stick Dead Zone", "How far a stick moves before anything happens. Raise it if the camera drifts by itself.", nullptr, "%d%%" },

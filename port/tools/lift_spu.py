@@ -88,8 +88,9 @@ __attribute__((constructor)) static void lair_job_pm_register(void)
     print(f"[pm] {len(fns)} functions -> {dest}")
 
 
-# The modules whose whole-function form gives the same results as the plain one in every run of scripts/whole_test.py.
-WHOLE_OK = ("e22B8", "e0688", "eBEE0", "eB460", "eFB40")
+# Every module is translated a whole function at a time (scripts/whole_test.py: the same results as the plain form in every
+# run), except this one: guard_bones() edits its plain form.
+PLAIN = ("e26C8",)
 
 # Routines replaced by hand-written ones (port/src/spu_native.h): module, whole function, its replacement.
 NATIVE = [("e22B8", "00004F78", "lair_native_22B8_4F78")]
@@ -138,7 +139,7 @@ def lift_jobmods(d, elf, out, tools, fast):
     cmd = [sys.executable, str(tools / "lift_jobmods.py"), "--engine-elf", str(elf), "--out", str(dest),
            "--register", str(dest / "jobmods_register.c"), "--symbol-prefix", "lair"]
     if fast:
-        cmd += ["--whole", "--whole-only", ",".join(WHOLE_OK)]
+        cmd += ["--whole", "--plain-only", ",".join(PLAIN)]
     subprocess.run(cmd, check=True, env=env)
     if fast:
         put_natives(dest)

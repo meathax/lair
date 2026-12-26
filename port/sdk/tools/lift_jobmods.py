@@ -49,6 +49,7 @@ ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LIFTER = os.path.join(os.path.dirname(__file__), "spu_lifter.py")
 REGCACHE = False   # --regcache
 WHOLE_ONLY = ()    # --whole-only
+PLAIN_ONLY = ()    # --plain-only
 WHOLE = False      # --whole
 BASE   = 0x4000
 
@@ -292,7 +293,7 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
     inside = module_seeds(raw, base)
     if code_end:
         inside = [a for a in inside if int(a, 0) < code_end]
-    if WHOLE and (not WHOLE_ONLY or name.endswith(WHOLE_ONLY)):
+    if WHOLE and (not WHOLE_ONLY or name.endswith(WHOLE_ONLY)) and not (PLAIN_ONLY and name.endswith(PLAIN_ONLY)):
         # $LBP_JOBMOD_EXTRA_FUNCS is one list for all modules: most of it only cuts
         # chunks in this one. Its own entry points get whole functions.
         own = {entry, base + 0x30} | pointer_table_targets(raw, base)
@@ -383,12 +384,14 @@ def main():
                          "point with everything it reaches, registers in C locals "
                          "(the title compiles runtime/spu/spu_regcache.c too).")
     ap.add_argument("--whole-only", default="", help="With --whole: only the modules whose names end like this (comma list).")
+    ap.add_argument("--plain-only", default="", help="With --whole: not the modules whose names end like this (comma list).")
     ap.add_argument("--merge-chunks", action="store_true",
                     help="Pass --merge-chunks to spu_lifter.py: each run of chunks "
                          "between call targets becomes one C function with gotos "
                          "instead of chunks linked by trampolines.")
     args = ap.parse_args()
-    global REGCACHE, WHOLE, WHOLE_ONLY
+    global REGCACHE, WHOLE, WHOLE_ONLY, PLAIN_ONLY
+    PLAIN_ONLY = tuple(x for x in args.plain_only.split(",") if x)
     WHOLE_ONLY = tuple(x for x in args.whole_only.split(",") if x)
     REGCACHE, WHOLE = args.regcache, args.whole
     OUTDIR  = args.out

@@ -23,6 +23,7 @@ void func_0017F63C_lifted(ppu_context* ctx);
 #ifdef LAIR_PGO_GEN
 extern "C" int __llvm_profile_write_file(void);
 #endif
+extern "C" volatile int g_spu_rc_mode;
 float lair_tune(const char* name, float value)
 {
     static struct { char name[32]; float v; } t[128]; static int n; static ULONGLONG at; static CRITICAL_SECTION cs; static LONG once;
@@ -32,6 +33,7 @@ float lair_tune(const char* name, float value)
     if (GetTickCount64() - at > 500) {
         at = GetTickCount64(); n = 0;
         if (FILE* f = fopen("tune.txt", "r")) { while (n < 128 && fscanf(f, "%31s %f", t[n].name, &t[n].v) == 2) n++; fclose(f); }
+        g_spu_rc_mode = 0; for (int i = 0; i < n; i++) if (!strcmp(t[i].name, "rcmode")) g_spu_rc_mode = (int)t[i].v;   /* 1: the SPU programs' plain form, to time the two */
 #ifdef LAIR_PGO_GEN      /* "pgodump N" (counting up) writes the profile so far to LLVM_PROFILE_FILE */
         static float dumped; for (int i = 0; i < n; i++) if (!strcmp(t[i].name, "pgodump") && t[i].v > dumped) { dumped = t[i].v; fprintf(stderr, "[pgo] written: %d\n", __llvm_profile_write_file()); }
 #endif
@@ -89,9 +91,9 @@ void func_0017F63C(ppu_context* ctx)
     if (tune) scaled(tune + 0x28, own ? TUNE("turnstart", 2) : 1);               /* how quickly a turn builds up: input.cpp eases the stick already */
     const ppu_context in = *ctx;
     func_0017F63C_lifted(ctx);
-    lair_flight_seen(c);
+    lair_flight_seen(c); lair_flight_hurt(c);
     static ULONGLONG last; const ULONGLONG now = GetTickCount64(); InterlockedAdd64(&s_clock, now - last < 100 ? (LONG64)(now - last) : 100);
-    if (now - last > 250) who = 0;               /* the game skips this during scenes, pursuits and the air fight: heights and angles from before are no measure */
+    if (now - last > 600) who = 0;               /* the game skips this during scenes, pursuits and the air fight: heights and angles from before are no measure */
     last = now;
     const float dt = g_rf(c + 0x130); const uint32_t state = g_r32(c + 0x574);
     /* Felt in the hands: the dash, and lighter the dodges and the half turn. */
@@ -143,24 +145,50 @@ void func_0017F63C(ppu_context* ctx)
             const float step = limit(-tp * (dive ? 2.0f : 1.6f), (dive ? TUNE("lvrated", .8f) : TUNE("lvrate", .5f)) * ease); tp += step * dt; vp = step; g_wf(c + 0x4F0, tp);
         }
     }
+    /* At the border of the level the game turns the dragon back by itself, and for those seconds the stick does nothing: it kept
+     * the angle of a dive all the way to the ground. It flies level instead. */
+    const bool turned = state == 1;
+    if (who == c && turned) { const float step = limit(-tp * 1.8f, .7f); tp += step * dt; vp = step; g_wf(c + 0x4F0, tp); }
+    /* Out of the half turn the dragon would hang almost still in the air, too slow to steer: it picks up most of the speed it
+     * had, unless the player brakes. The body's velocity: +90 of the rigid body. */
+    static float cruise, again;
+    if (who != c || state == 6) cruise = again = 0;
+    else if (state == 0x14) again = 1.5f;
+    else if (again > 0) {
+        HostPad h; lair_host_pad_peek(&h); again = h.lt > .1f || state == 3 ? 0 : again - dt;
+        float ahead = 0, v[3]; for (int i = 0; i < 3; i++) { v[i] = g_rf(body + 0x90 + 4 * i); ahead += v[i] * fwd[i]; }
+        const float goal = fminf(cruise, 140) * TUNE("aboutkeep", .85f), more = fminf(goal - ahead, TUNE("aboutpush", 170) * dt);
+        if (steady && ahead < goal && again > 0) for (int i = 0; i < 3; i++) g_wf(body + 0x90 + 4 * i, v[i] + fwd[i] * more);
+        if (ahead >= goal) again = 0;
+    }
+    else if (steady) cruise = g_rf(c + 0xE0);
     /* The ground and the top of the level: the nose comes round in time for the speed. (The game only limits the angle by the
      * height, which is too late for a fast dive.) Not while the player pushes on into a slam, where the game would do one, nor
      * with both triggers held to land. */
-    static float y0, sink; const float y = g_rf(g_r32(c + 0x80) + 0x34);          /* followed through every move, or the first frame after one would see a fall */
+    static float y0, sink, ground, rise; static bool rose; const float y = g_rf(g_r32(c + 0x80) + 0x34);          /* followed through every move, or the first frame after one would see a fall */
     sink = who == c ? sink + (limit((y0 - y) / dt, 200) - sink) * (1 - expf(-dt * 20)) : 0; y0 = y;
-    if (who == c && steady && TUNE("guard", 1)) {
+    if (who != c || !(steady || turned)) { rose = false; rise = 0; }
+    if (who == c && (steady || turned) && TUNE("guard", 1)) {
         const float v = g_rf(c + 0xE0) > 30 ? g_rf(c + 0xE0) : 30;
-        float low = 1e6f;                                    /* the heights the game measured in this frame: here, and 50 units ahead */
-        if (fabsf(y - g_rf(c + 0x1150) - g_rf(c + 0x1178)) < .1f) low = g_rf(c + 0x1178);
-        if (fabsf(y - g_rf(c + 0x1184) - g_rf(c + 0x1188)) < .1f && g_rf(c + 0x1188) < low) low = g_rf(c + 0x1188);
+        float low = 1e6f, slope = 0;                         /* the heights the game measured in this frame: here, and 50 units ahead */
+        const float g1 = g_rf(c + 0x1150), g2 = g_rf(c + 0x1184); const bool s1 = fabsf(y - g1 - g_rf(c + 0x1178)) < .1f, s2 = fabsf(y - g2 - g_rf(c + 0x1188)) < .1f;
+        if (s1 && y - g1 > -5) low = y - g1;                 /* (further above the dragon it is a bridge or a pillar, not the ground) */
+        if (s2 && y - g2 < low) low = y - g2;
+        /* Rising ground: seen under the dragon, and ahead as long as it is a hill and not a wall or a bridge. */
+        if (s1) { const float up = (g1 - ground) / dt; rise += ((rose && up > 0 && up < v ? up / v : 0) - rise) * (1 - expf(-dt * 10)); ground = g1; } rose = s1;
+        if (s1) slope = fminf(rise, .8f);
+        if (s1 && s2 && (g2 - g1) < 35) slope = fmaxf(slope, fminf(atanf((g2 - g1) / 50), .8f));
         const float W = TUNE("pullrate", 1.4f), clear = TUNE("clearance", 10), lead = TUNE("pulllead", .4f), top = g_rf(c + 0x8D4);
         auto most = [&](float room) { const float x = (room < 0 ? 0 : room) * W / v; return x < 1 ? acosf(1 - x) : 1.571f; };
         HostPad h; lair_host_pad_peek(&h); const uint32_t area = g_r32(c + 0x1C);
         const bool slam = lair_stick.dive > .4f && tp > .52f && vm_base[c + 0x568] && !vm_base[c + 0x1180] && area && (g_r32(area + 0x760) & g_r32(c + 0x8E4) & 0x20);
         float want = tp;
-        if (!slam && !(h.lt > .1f && h.rt > .1f)) want = fminf(want, most(low - clear - (sink > 0 ? sink : 0) * lead));
+        if (!slam && !(h.lt > .1f && h.rt > .1f)) {
+            const float room = low - clear - (sink > 0 ? sink : 0) * lead;                  /* too low: up again within a third of a second */
+            want = fminf(want, fmaxf(most(room) - slope - (room < 0 ? fminf(-room / (v * .35f), .35f) : 0), -.8f));
+        }
         if (top < 1e30f) want = fmaxf(want, -most(top - y - clear + (sink < 0 ? sink : 0) * lead));
-        if (want != tp) { tp = tp0 + limit(want - tp0, 2.2f * dt); vp = (tp - tp0) / dt; g_wf(c + 0x4F0, tp); }
+        if (want != tp) { tp = tp0 + limit(want - tp0, (slope > .1f ? 2.8f : 2.2f) * dt); vp = (tp - tp0) / dt; g_wf(c + 0x4F0, tp); }
     }
     held_p = on_p; held_y = on_y; tp0 = tp; ty0 = ty;
 
