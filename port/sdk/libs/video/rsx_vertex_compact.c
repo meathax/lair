@@ -605,15 +605,17 @@ static int rsx_vertex_remap_dense(
     u32* unique_count)
 {
     const u32 base = refs[0].base_index;
-    u32 lo = refs[0].vertex_id, hi = lo;
+    /* Accumulate mismatches so the compiler can vectorize all three reductions.
+     * Mixed bases still fall back before any references are rewritten. */
+    u32 lo = refs[0].vertex_id, hi = lo, mismatch = 0;
     for (u32 i = 1; i < count; i++) {
-        if (refs[i].base_index != base) return 0;
+        mismatch |= refs[i].base_index ^ base;
         const u32 v = refs[i].vertex_id;
         if (v < lo) lo = v;
         if (v > hi) hi = v;
     }
     const u64 range = (u64)hi - lo + 1u;
-    if (range > RSX_REMAP_DENSE_MAX) return 0;
+    if (mismatch || range > RSX_REMAP_DENSE_MAX) return 0;
     if (range > remap->dense_capacity) {
         u32 cap = remap->dense_capacity ? remap->dense_capacity : 4096u;
         while (cap < range) cap *= 2u;

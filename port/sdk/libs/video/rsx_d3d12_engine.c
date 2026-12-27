@@ -110,6 +110,8 @@ typedef struct {
     ID3D12Resource* res;        /* NULL for a view: see alias            */
     EngObjKind kind;
     u32 alias;                  /* OBJ_VIEW: the surface handle it views */
+    u32 view_link;              /* surface: first view handle; view: next sibling */
+    u32 view_remap, view_format;
     DXGI_FORMAT fmt;
     u32 w, h, mips, faces;      /* host pixels                           */
     u32 gw, gh;                 /* guest pixels; w,h = gw,gh * the scale  */
@@ -232,6 +234,23 @@ static void eng_read_scale(void)
     }
 }
 
+typedef struct EngCopyPso {
+    int cls;
+    DXGI_FORMAT fmt;
+    ID3D12PipelineState* pso;   /* NULL for a failed build */
+    struct EngCopyPso* next;
+} EngCopyPso;
+
+static void eng_copy_clear(EngCopyPso** head)
+{
+    while (*head) {
+        EngCopyPso* entry = *head;
+        *head = entry->next;
+        RELEASE(entry->pso);
+        free(entry);
+    }
+}
+
 typedef struct {
     ID3DBlob* vs; ID3DBlob* ps;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;   /* everything but the topology class */
@@ -248,17 +267,9 @@ typedef struct {
     ID3D12PipelineState* pso1[3];
     int failed1[3];
     u32 vs_blocks;   /* the vertex constants its vertex program reads (eng_vs_blocks) */
-    /* The same geometry with the snapshot-copy pixel shader (see
-     * eng_encode_copy_draw), by topology class, for one target format. */
-    ID3D12PipelineState* copy_pso[3];
-    DXGI_FORMAT copy_fmt[3];
-    int copy_failed[3];
-    /* The same reading the target's multisampled twin (eng_ms_*): for a
-     * snapshot taken while the twin holds draws the target lacks, instead
-     * of a resolve of the whole twin first. */
-    ID3D12PipelineState* copy_pso_ms[3];
-    DXGI_FORMAT copy_fmt_ms[3];
-    int copy_failed_ms[3];
+    /* Snapshot copies by topology and format, from the resolved surface
+     * or its multisampled twin. Keep earlier formats alive for queued lists. */
+    EngCopyPso* copies[2];
     /* The MSAA build (s_ms_n samples), for passes into MSAA twins. */
     ID3D12PipelineState* psoms[3];
     int failedms[3];
@@ -295,9 +306,8 @@ static u64 s_snap_incr_n, s_snap_full_n, s_snap_copy_draws;   /* RSX_GPU_TIME */
 int g_rsx_snap_incr = -1;   /* RSX_SNAP_INCR (see eng_encode_records) */
 
 
-typedef struct { u64 hash; ID3DBlob* blob; } EngBlob;
+typedef struct { u64 key; ID3DBlob* blob; int loading; CONDITION_VARIABLE ready; } EngBlob;
 typedef struct { u64 key; } EngSampler;   /* the descriptor lives at CPU sampler slot i+1 */
-typedef struct { u32 surface, remap, format, view; } EngView;
 
 typedef enum {
     ENG_REC_DRAW, ENG_REC_CLEAR_COLOR, ENG_REC_CLEAR_DS, ENG_REC_DEPTH_RESOLVE,
@@ -470,7 +480,7 @@ static EngBlob s_blob[ENG_MAX_BLOBS]; static u32 s_blob_count;
 static EngSampler s_samp[ENG_MAX_SAMPLERS]; static u32 s_samp_count;
 #define ENG_SAMP_HASH 1024u              /* 2^10: the shift in eng_sampler_slot */
 static u16 s_samp_hash[ENG_SAMP_HASH];   /* sampler + 1 by its key; at most a quarter full */
-static EngView s_view[ENG_MAX_VIEWS]; static u32 s_view_count;
+static u32 s_view_count;
 static u32 s_rec_count, s_dropped;   /* records in the batch being recorded (s_wb) */
 static EngRecord s_pending;
 static ID3D12Resource* s_buf[ENG_MAX_BUFS]; static u32 s_buf_bytes[ENG_MAX_BUFS];
@@ -1237,13 +1247,15 @@ static void eng_obj_release(void* user, u32 handle)
      * recorded so far are encoded first. Nothing else reads it. */
     if (s_ms_n > 1 && (o->kind == OBJ_COLOR || o->kind == OBJ_DEPTH)) eng_enc_drain();
     o->retired = 1;
-    /* Any view cut from this object stops being valid with it. */
-    for (u32 i = 0; i < s_view_count; i++)
-        if (s_view[i].surface == handle) {
-            eng_obj_release(NULL, s_view[i].view);
-            s_view[i] = s_view[--s_view_count];
-            i--;
-        }
+    /* Unlink before retirement. The encoder may still resolve the alias
+     * until the fence completes, but a new lookup must never return it. */
+    if (o->kind == OBJ_VIEW) {
+        u32* link = &s_obj[o->alias - 1].view_link;
+        while (*link && *link != handle) link = &s_obj[*link - 1].view_link;
+        if (*link) { *link = o->view_link; s_view_count--; }
+    } else {
+        while (o->view_link) eng_obj_release(NULL, o->view_link);
+    }
     if (s_retired_count < ENG_MAX_OBJECTS) {
         s_retired[s_retired_count] = handle;
         s_retired_fence[s_retired_count] = eng_retire_fence();
@@ -2160,6 +2172,27 @@ static PsoProg* s_pso_prog;
 static u32 s_pso_prog_n;
 static SRWLOCK s_pso_prog_lock = SRWLOCK_INIT;
 
+/* Prewarm and on-demand creation share the disk cache. An interrupted
+ * write can leave a valid checksum header followed by a partial program.
+ * Treat it as a miss before giving the bytecode to the driver. */
+static ID3DBlob* eng_read_dxbc(const char* path, const u32* expected_id)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    ID3DBlob* blob = NULL;
+    u32 header[8];
+    if (fread(header, 1, sizeof header, f) == sizeof header &&
+        !memcmp(header, "DXBC", 4) &&
+        (!expected_id || !memcmp(header + 1, expected_id, 16)) &&
+        header[6] >= sizeof header && header[7] && header[7] <= (header[6] - sizeof header) / 4 &&
+        !fseek(f, 0, SEEK_END) && ftell(f) == (long long)header[6] &&
+        !fseek(f, 0, SEEK_SET) && SUCCEEDED(D3DCreateBlob(header[6], &blob))) {
+        if (fread(CALL0(blob, GetBufferPointer), 1, header[6], f) != header[6]) RELEASE(blob);
+    }
+    fclose(f);
+    return blob;
+}
+
 static ID3DBlob* pso_program(const u32* id)
 {
     ID3DBlob* b = NULL;
@@ -2168,14 +2201,7 @@ static ID3DBlob* pso_program(const u32* id)
         PsoProg* p = &s_pso_prog[i];
         if (memcmp(p->id, id, 16)) continue;
         if (!p->blob && p->path) {
-            FILE* f = fopen(p->path, "rb");
-            if (f) {
-                fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
-                if (n > 0 && SUCCEEDED(D3DCreateBlob((SIZE_T)n, &p->blob)) &&
-                    fread(CALL0(p->blob, GetBufferPointer), 1, (size_t)n, f) != (size_t)n)
-                    RELEASE(p->blob);
-                fclose(f);
-            }
+            p->blob = eng_read_dxbc(p->path, id);
             free(p->path); p->path = NULL;
         }
         b = p->blob;
@@ -2926,19 +2952,29 @@ static int eng_init(void* user, u32 width, u32 height)
 }
 
 static void eng_enc_stop(void);
+static void eng_copy_pso_stop(void);
+static void eng_release_variants(void);
 static void eng_shutdown(void* user)
 {
     (void)user;
     eng_enc_stop();
+    eng_copy_pso_stop();
     if (s_queue && s_fence) fence_wait(fence_signal());
     eng_pso_list_shutdown();
-    for (u32 i = 0; i < s_obj_count; i++) { RELEASE(s_obj[i].res); memset(&s_obj[i], 0, sizeof s_obj[i]); }
+    eng_release_variants();
+    for (u32 i = 0; i < s_obj_count; i++) { RELEASE(s_obj[i].ms); RELEASE(s_obj[i].res); memset(&s_obj[i], 0, sizeof s_obj[i]); }
     s_obj_count = s_obj_free_count = s_retired_count = 0;
     for (u32 i = 0; i < s_ntheap; i++) { RELEASE(s_theap[i].heap); free(s_theap[i].m.fr); memset(&s_theap[i], 0, sizeof s_theap[i]); }
     s_ntheap = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
-        RELEASE(s_pipe[i].vs); RELEASE(s_pipe[i].ps);
-        for (int k = 0; k < 3; k++) { RELEASE(s_pipe[i].pso[k]); RELEASE(s_pipe[i].psoh[k]); }
+        EngPipeline* p = &s_pipe[i];
+        RELEASE(p->vs); RELEASE(p->ps); RELEASE(p->ps1);
+        eng_copy_clear(&p->copies[0]); eng_copy_clear(&p->copies[1]);
+        free(p->ps_plain); p->ps_plain = NULL;
+        for (int k = 0; k < 3; k++) {
+            RELEASE(p->pso[k]); RELEASE(p->psoh[k]); RELEASE(p->pso1[k]);
+            RELEASE(p->psoms[k]); RELEASE(p->mv_pso[k]);
+        }
     }
     s_pipe_count = 0;
     for (u32 i = 0; i < s_blob_count; i++) RELEASE(s_blob[i].blob);
@@ -3127,26 +3163,24 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
 {
     (void)user;
     EngObj* o = eng_obj(surface);
-    if (!o || !o->res) return 0;
-    /* Asked for by every draw that samples a target: where in the table a
-     * view was found last, looked at first (entries move: compared again). */
-    static u16 at[1024];
-    u16* const hint = &at[(((u64)surface << 40 ^ (u64)rsx_format << 32 ^ remap) * 0x9E3779B97F4A7C15ull) >> 54];
-    for (u32 n = 0; n <= s_view_count; n++) {
-        const u32 i = n ? n - 1u : *hint;
-        if (i >= s_view_count) continue;
-        if (s_view[i].surface == surface && s_view[i].remap == remap && s_view[i].format == rsx_format) {
-            *hint = (u16)i;
-            return s_view[i].view;
-        }
+    if (!o || o->retired || !o->res) return 0;
+    /* Most surfaces have just one view. Walk only this surface's views,
+     * even when thousands of other surfaces use the same format. */
+    u32* link = &o->view_link;
+    while (*link) {
+        EngObj* v = &s_obj[*link - 1];
+        if (v->view_remap == remap && v->view_format == rsx_format) return *link;
+        link = &v->view_link;
     }
     if (s_view_count >= ENG_MAX_VIEWS) return 0;
     const u32 handle = eng_obj_add(NULL, OBJ_VIEW, o->fmt, o->w, o->h, 1, 1, o->state);
     if (!handle) return 0;
-    s_obj[handle - 1].alias = surface;
+    EngObj* v = &s_obj[handle - 1];
+    v->alias = surface;
+    v->view_remap = remap;
+    v->view_format = rsx_format;
     eng_write_srv(handle, o->res, o->fmt, o->mips, 1, eng_mapping(remap, rsx_format));   /* (more than one: eng_surface_chain) */
-    s_view[s_view_count].surface = surface; s_view[s_view_count].remap = remap;
-    s_view[s_view_count].format = rsx_format; s_view[s_view_count].view = handle;
+    *link = handle;
     s_view_count++;
     return handle;
 }
@@ -3353,9 +3387,8 @@ static void eng_query_report(void* user, u32 query, u32 report_index)
 
 static void dump_shader(const char* name, const void* text, size_t n)
 {
-    static const char* dir = (const char*)1;
-    if (dir == (const char*)1) { dir = getenv("PS3RECOMP_SHADER_DUMP"); if (dir && !*dir) dir = NULL; }
-    if (!dir) return;
+    const char* dir = getenv("PS3RECOMP_SHADER_DUMP");
+    if (!dir || !*dir) return;
     char path[1024];
     snprintf(path, sizeof path, "%s/%s", dir, name);
     FILE* f = fopen(path, "wb");
@@ -3367,74 +3400,71 @@ static void dump_shader(const char* name, const void* text, size_t n)
 /* Compiled DXBC, keyed on the HLSL the decompilers emitted: one program is
  * compiled once however many pipeline variants reference it.
  * PS3RECOMP_DXBC_CACHE=<dir> keeps the bytecode on disk between runs. */
-static SRWLOCK s_blob_lock = SRWLOCK_INIT;
-static ID3DBlob* eng_shader(const char* hlsl, int stage, const char* what)
+static ID3DBlob* eng_shader_load(const char* hlsl, u32 len, int stage, const char* what, u64 hash, u64 key)
 {
-    const u32 len = (u32)strlen(hlsl);
-    const u64 hash = fnv1a64(hlsl, len, 1469598103934665603ull);
-    /* The cache under its own lock and the compile under none. A D3DCompile
-     * is 20-300 ms, and with it inside s_pipe_lock every state object the
-     * walker had to build for a draw queued behind the build thread: frames
-     * of 100-300 ms the first time through an area, on a machine without the
-     * bytecode cache. Two threads compiling the same text keep the first
-     * one in. */
-    AcquireSRWLockExclusive(&s_blob_lock);
-    for (u32 i = 0; i < s_blob_count; i++)
-        if (s_blob[i].hash == hash) { ID3DBlob* b = s_blob[i].blob; ReleaseSRWLockExclusive(&s_blob_lock); return b; }
-    ReleaseSRWLockExclusive(&s_blob_lock);
-
     char name[96];
     snprintf(name, sizeof name, "%s_%016llx.hlsl", what, (unsigned long long)hash);
     dump_shader(name, hlsl, len);
 
-    static const char* cache_dir = (const char*)1;
-    if (cache_dir == (const char*)1) {
-        cache_dir = getenv("PS3RECOMP_DXBC_CACHE");
-        if (cache_dir && *cache_dir) _mkdir(cache_dir); else cache_dir = NULL;
-    }
+    const char* cache_dir = getenv("PS3RECOMP_DXBC_CACHE");
     char cpath[1024] = "";
     ID3DBlob* blob = NULL;
-    if (cache_dir) {
-        const u64 key = fnv1a64("dxbc-v1", 7, hash ^ (u64)(stage + 1) * 0x9E3779B97F4A7C15ull);
-        snprintf(cpath, sizeof cpath, "%s/%s_%016llx.dxbc", cache_dir, what, (unsigned long long)key);
-        FILE* cf = fopen(cpath, "rb");
-        if (cf) {
-            fseek(cf, 0, SEEK_END); long n = ftell(cf); fseek(cf, 0, SEEK_SET);
-            if (n > 0 && SUCCEEDED(D3DCreateBlob((SIZE_T)n, &blob))) {
-                if (fread(CALL0(blob, GetBufferPointer), 1, (size_t)n, cf) != (size_t)n) RELEASE(blob);
-            }
-            fclose(cf);
-        }
+    if (cache_dir && *cache_dir) {
+        int n = snprintf(cpath, sizeof cpath, "%s/%s_%016llx.dxbc", cache_dir, what, (unsigned long long)key);
+        if (n < 0 || (size_t)n >= sizeof cpath) cpath[0] = 0;
+        else blob = eng_read_dxbc(cpath, NULL);
     }
     if (!blob) {
         snprintf(name, sizeof name, "%s %016llx", what, (unsigned long long)hash);
         blob = eng_compile(hlsl, len, "main", stage == 0 ? "vs_5_0" : "ps_5_0", name);
         if (blob && cpath[0]) {
-            char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", cpath);
+            _mkdir(cache_dir);
+            char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.%lu.%lu.tmp", cpath, GetCurrentProcessId(), GetCurrentThreadId());
             FILE* cf = fopen(tmp, "wb");
             if (cf) {
-                fwrite(CALL0(blob, GetBufferPointer), 1, CALL0(blob, GetBufferSize), cf);
-                fclose(cf);
-                remove(cpath); rename(tmp, cpath);
+                const size_t n = CALL0(blob, GetBufferSize);
+                const int complete = fwrite(CALL0(blob, GetBufferPointer), 1, n, cf) == n;
+                if (fclose(cf) || !complete || !MoveFileExA(tmp, cpath, MOVEFILE_REPLACE_EXISTING))
+                    remove(tmp);
             }
         }
     }
+    return blob;
+}
+
+/* Reserve a stable slot before doing I/O or compilation. Pipeline variants
+ * sharing a shader wait for its owner, unrelated programs build in parallel. */
+static SRWLOCK s_blob_lock = SRWLOCK_INIT;
+static ID3DBlob* eng_shader(const char* hlsl, int stage, const char* what)
+{
+    const u32 len = (u32)strlen(hlsl);
+    const u64 hash = fnv1a64(hlsl, len, 1469598103934665603ull);
+    const u64 key = fnv1a64("dxbc-v1", 7, hash ^ (u64)(stage + 1) * 0x9E3779B97F4A7C15ull);
     AcquireSRWLockExclusive(&s_blob_lock);
     for (u32 i = 0; i < s_blob_count; i++)
-        if (s_blob[i].hash == hash) {   /* compiled by another thread meanwhile */
+        if (s_blob[i].key == key) {
+            while (s_blob[i].loading)
+                SleepConditionVariableSRW(&s_blob[i].ready, &s_blob_lock, INFINITE, 0);
             ID3DBlob* b = s_blob[i].blob;
             ReleaseSRWLockExclusive(&s_blob_lock);
-            RELEASE(blob);
             return b;
         }
     if (s_blob_count >= ENG_MAX_BLOBS) {
         static int said;
         if (!said) { said = 1; fprintf(stderr, "[rsx engine/d3d12] shader table full (%u): new programs are NOT drawn\n", s_blob_count); }
-        ReleaseSRWLockExclusive(&s_blob_lock); RELEASE(blob); return NULL;
+        ReleaseSRWLockExclusive(&s_blob_lock); return NULL;
     }
-    s_blob[s_blob_count].hash = hash;
-    s_blob[s_blob_count].blob = blob;
-    s_blob_count++;
+    EngBlob* slot = &s_blob[s_blob_count++];
+    InitializeConditionVariable(&slot->ready);
+    slot->key = key;
+    slot->loading = 1;
+    ReleaseSRWLockExclusive(&s_blob_lock);
+
+    ID3DBlob* blob = eng_shader_load(hlsl, len, stage, what, hash, key);
+    AcquireSRWLockExclusive(&s_blob_lock);
+    slot->blob = blob;
+    slot->loading = 0;
+    WakeAllConditionVariable(&slot->ready);
     ReleaseSRWLockExclusive(&s_blob_lock);
     return blob;
 }
@@ -4627,10 +4657,15 @@ static void eng_ms_touch(u32 h, const D3D12_RECT* sc)
 }
 /* A stale colour twin is drawn over with its resolved target (a blit per
  * format and sample count); a stale depth twin cleared. */
+static ID3D12PipelineState* s_refresh[256];   /* by DXGI format, cleared on a sample count change */
+static void eng_refresh_clear(void)
+{
+    for (size_t i = 0; i < sizeof s_refresh / sizeof *s_refresh; i++) RELEASE(s_refresh[i]);
+}
 static ID3D12PipelineState* eng_ms_refresh_pso(DXGI_FORMAT f)
 {
-    static struct { DXGI_FORMAT f; u32 n; ID3D12PipelineState* pso; } cache[16]; static u32 nc;
-    for (u32 i = 0; i < nc; i++) if (cache[i].f == f && cache[i].n == s_ms_n) return cache[i].pso;
+    if ((u32)f >= sizeof s_refresh / sizeof *s_refresh) return NULL;
+    if (s_refresh[f]) return s_refresh[f];
     if (!s_helper_vs_blob || !s_helper_blit_blob) return NULL;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
     pd.pRootSignature = s_helper_rootsig;
@@ -4645,7 +4680,7 @@ static ID3D12PipelineState* eng_ms_refresh_pso(DXGI_FORMAT f)
     pd.SampleDesc.Count = s_ms_n;
     ID3D12PipelineState* pso = NULL;
     if (FAILED(CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)&pso))) pso = NULL;
-    if (nc < 16) { cache[nc].f = f; cache[nc].n = s_ms_n; cache[nc].pso = pso; nc++; }
+    s_refresh[f] = pso;
     return pso;
 }
 static void eng_ms_refresh(u32 h)
@@ -4886,6 +4921,8 @@ static ID3D12PipelineState* eng_pso_bias(u32 pipeline, int cls, int ms, int unsc
 static void eng_ms_apply(int want)
 {
     eng_gpu_idle();
+    eng_copy_pso_stop();
+    eng_refresh_clear();
     for (u32 i = 0; i < s_obj_count; i++) {
         EngObj* o = &s_obj[i];
         RELEASE(o->ms);
@@ -4900,11 +4937,12 @@ static void eng_ms_apply(int want)
     /* The count changes with the builds dropped: a build thread at one of
      * the old count finds that under the same lock (eng_pso_ms). */
     AcquireSRWLockExclusive(&s_pipe_lock);
-    for (u32 i = 0; i < s_pipe_count; i++)
+    for (u32 i = 0; i < s_pipe_count; i++) {
+        eng_copy_clear(&s_pipe[i].copies[1]);
         for (int c = 0; c < 3; c++) {
             RELEASE(s_pipe[i].psoms[c]); s_pipe[i].failedms[c] = 0;
-            RELEASE(s_pipe[i].copy_pso_ms[c]); s_pipe[i].copy_failed_ms[c] = 0;
         }
+    }
     s_ms_n = n ? n : 1;
     ReleaseSRWLockExclusive(&s_pipe_lock);
     RELEASE(s_snap_copy_ms_ps);
@@ -5132,16 +5170,26 @@ static void eng_encode_draw(const EngRecord* r)
  * earlier one in the same submit takes the full copy. RSX_SNAP_INCR=0: full
  * copies always. */
 
+/* Entries are immutable until the GPU and copy worker have both stopped. */
+static EngCopyPso* eng_copy_find(EngPipeline* p, int cls, DXGI_FORMAT fmt, int ms)
+{
+    AcquireSRWLockShared(&s_pipe_lock);
+    EngCopyPso* e = p->copies[!!ms];
+    while (e && (e->cls != cls || e->fmt != fmt)) e = e->next;
+    ReleaseSRWLockShared(&s_pipe_lock);
+    return e;
+}
+
 static ID3D12PipelineState* eng_copy_pso_build(u32 pipeline, int cls, DXGI_FORMAT fmt, int ms)
 {
     ID3DBlob* ps_blob = ms ? s_snap_copy_ms_ps : s_snap_copy_ps;
     if (!ps_blob || !pipeline || pipeline > s_pipe_count) return NULL;
     EngPipeline* p = &s_pipe[pipeline - 1];
-    ID3D12PipelineState** slot = ms ? &p->copy_pso_ms[cls] : &p->copy_pso[cls];
-    DXGI_FORMAT* slot_fmt = ms ? &p->copy_fmt_ms[cls] : &p->copy_fmt[cls];
-    int* failed = ms ? &p->copy_failed_ms[cls] : &p->copy_failed[cls];
-    if (!p->vs || *failed) return NULL;
-    if (*slot && *slot_fmt == fmt) return *slot;
+    if (!p->vs) return NULL;
+    EngCopyPso* entry = eng_copy_find(p, cls, fmt, ms);
+    if (entry) return entry->pso;
+    entry = (EngCopyPso*)malloc(sizeof *entry);
+    if (!entry) return NULL;
     /* As eng_pso: built under no lock, published under it. */
     ID3D12PipelineState* pso = NULL;
     {
@@ -5172,18 +5220,16 @@ static ID3D12PipelineState* eng_copy_pso_build(u32 pipeline, int cls, DXGI_FORMA
          * count in use, so its states stay off the list. */
         HRESULT hr = ms ? CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)&pso)
                         : eng_create_pso(&pd, &pso);
-        AcquireSRWLockExclusive(&s_pipe_lock);
-        if (*slot && *slot_fmt == fmt) { RELEASE(pso); pso = *slot; }
-        else if (FAILED(hr)) {
+        if (FAILED(hr)) {
             static int n = 0;
             if (n < 8 && ++n) fprintf(stderr, "[rsx engine/d3d12] snapshot-copy pipeline failed: 0x%08lX\n", (long)hr);
-            *failed = 1; pso = NULL;
-        } else if (ms && ps_blob != s_snap_copy_ms_ps) {
-            RELEASE(pso);   /* the sample count changed meanwhile: stale */
-        } else {
-            /* A format change leaves the old one to any list still naming it. */
-            *slot = pso; *slot_fmt = fmt;
+            pso = NULL;
         }
+        /* One producer, either the copy worker or the synchronous encoder. */
+        entry->cls = cls; entry->fmt = fmt; entry->pso = pso;
+        AcquireSRWLockExclusive(&s_pipe_lock);
+        entry->next = p->copies[!!ms];
+        p->copies[!!ms] = entry;
         ReleaseSRWLockExclusive(&s_pipe_lock);
     }
     return pso;
@@ -5197,44 +5243,68 @@ static SRWLOCK s_cp_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_cp_cv = CONDITION_VARIABLE_INIT;
 static struct { u32 pipeline; int cls; DXGI_FORMAT fmt; int ms; } s_cp_req[256];
 static u32 s_cp_head, s_cp_tail;      /* ring of requests */
-static int s_cp_thread_started;
+static HANDLE s_cp_thread;
+static int s_cp_quit;
 static DWORD WINAPI eng_copy_pso_worker(LPVOID arg)
 {
     (void)arg;
     rsx_use_every_core();
     for (;;) {
         AcquireSRWLockExclusive(&s_cp_lock);
-        while (s_cp_head == s_cp_tail) SleepConditionVariableSRW(&s_cp_cv, &s_cp_lock, INFINITE, 0);
-        const u32 i = s_cp_head++ % 256u;
+        while (!s_cp_quit && s_cp_head == s_cp_tail) SleepConditionVariableSRW(&s_cp_cv, &s_cp_lock, INFINITE, 0);
+        if (s_cp_quit) { ReleaseSRWLockExclusive(&s_cp_lock); break; }
+        const u32 i = s_cp_head % 256u;
         const u32 pl = s_cp_req[i].pipeline; const int cls = s_cp_req[i].cls; const DXGI_FORMAT fmt = s_cp_req[i].fmt;
         const int ms = s_cp_req[i].ms;
         ReleaseSRWLockExclusive(&s_cp_lock);
         eng_copy_pso_build(pl, cls, fmt, ms);
+        AcquireSRWLockExclusive(&s_cp_lock);
+        s_cp_head++;
+        ReleaseSRWLockExclusive(&s_cp_lock);
     }
     return 0;
 }
+/* The encoder has settled. Finish any build holding shader pointers before
+ * replacing them. Abandoned requests can be submitted again on demand. */
+static void eng_copy_pso_stop(void)
+{
+    if (!s_cp_thread) return;
+    AcquireSRWLockExclusive(&s_cp_lock);
+    s_cp_quit = 1;
+    WakeConditionVariable(&s_cp_cv);
+    ReleaseSRWLockExclusive(&s_cp_lock);
+    WaitForSingleObject(s_cp_thread, INFINITE);
+    CloseHandle(s_cp_thread);
+    s_cp_thread = NULL;
+    s_cp_quit = 0; s_cp_head = s_cp_tail = 0;
+}
+
 static ID3D12PipelineState* eng_copy_pso(u32 pipeline, int cls, DXGI_FORMAT fmt, int ms)
 {
     if (!(ms ? s_snap_copy_ms_ps : s_snap_copy_ps) || !pipeline || pipeline > s_pipe_count) return NULL;
     EngPipeline* p = &s_pipe[pipeline - 1];
-    if (!p->vs || (ms ? p->copy_failed_ms[cls] : p->copy_failed[cls])) return NULL;
-    if (ms) { if (p->copy_pso_ms[cls] && p->copy_fmt_ms[cls] == fmt) return p->copy_pso_ms[cls]; }
-    else    { if (p->copy_pso[cls] && p->copy_fmt[cls] == fmt) return p->copy_pso[cls]; }
+    if (!p->vs) return NULL;
+    EngCopyPso* entry = eng_copy_find(p, cls, fmt, ms);
+    if (entry) return entry->pso;
     static int async = -1;
     if (async < 0) { const char* e = getenv("RSX_ASYNC_SHADERS"); async = !(e && e[0] == '0'); }
     if (!async) return eng_copy_pso_build(pipeline, cls, fmt, ms);
-    /* Ask once per (pipeline, class, format, variant): requests[] remembers. */
-    static struct { u32 pipeline; int cls; DXGI_FORMAT fmt; int ms; } asked[1024];
-    static u32 nasked;
-    for (u32 i = 0; i < nasked; i++)
-        if (asked[i].pipeline == pipeline && asked[i].cls == cls && asked[i].fmt == fmt && asked[i].ms == ms) return NULL;
-    if (nasked < 1024) { asked[nasked].pipeline = pipeline; asked[nasked].cls = cls; asked[nasked].fmt = fmt; asked[nasked].ms = ms; nasked++; }
+    /* Deduplicate only queued and active builds. Remembering every request
+     * forever also suppressed retries after queue overflow or MSAA changes. */
     AcquireSRWLockExclusive(&s_cp_lock);
-    if (!s_cp_thread_started) {
-        HANDLE th = CreateThread(NULL, 1u << 20, eng_copy_pso_worker, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-        if (th) { SetThreadDescription(th, L"rsx copy pipelines"); CloseHandle(th); s_cp_thread_started = 1; }
+    for (u32 k = s_cp_head; k != s_cp_tail; k++) {
+        const u32 i = k % 256u;
+        if (s_cp_req[i].pipeline == pipeline && s_cp_req[i].cls == cls &&
+            s_cp_req[i].fmt == fmt && s_cp_req[i].ms == ms) {
+            ReleaseSRWLockExclusive(&s_cp_lock);
+            return NULL;
+        }
     }
-    if (s_cp_thread_started && s_cp_tail - s_cp_head < 256u) {
+    if (!s_cp_thread) {
+        s_cp_thread = CreateThread(NULL, 1u << 20, eng_copy_pso_worker, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (s_cp_thread) SetThreadDescription(s_cp_thread, L"rsx copy pipelines");
+    }
+    if (s_cp_thread && s_cp_tail - s_cp_head < 256u) {
         const u32 i = s_cp_tail++ % 256u;
         s_cp_req[i].pipeline = pipeline; s_cp_req[i].cls = cls; s_cp_req[i].fmt = fmt; s_cp_req[i].ms = ms;
         WakeConditionVariable(&s_cp_cv);
@@ -6417,6 +6487,7 @@ static void eng_display_reload(void)
 static void eng_rescale(void)
 {
     eng_gpu_idle();
+    eng_copy_pso_stop();
     AcquireSRWLockExclusive(&s_pipe_lock);
     u32 np = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
@@ -6486,12 +6557,11 @@ static void eng_rescale(void)
             eng_write_srv(h, o->res, ENG_DEPTH_SRV_FMT, 1, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
         o->w = nw; o->h = nh;
-        for (u32 v = 0; v < s_view_count; v++)
-            if (s_view[v].surface == h) {
-                eng_write_srv(s_view[v].view, o->res, o->fmt, 1, 1, eng_mapping(s_view[v].remap, s_view[v].format));
-                EngObj* vo = eng_obj(s_view[v].view);
-                if (vo) { vo->w = nw; vo->h = nh; }
-            }
+        for (u32 v = o->view_link; v; v = s_obj[v - 1].view_link) {
+            EngObj* vo = &s_obj[v - 1];
+            eng_write_srv(v, o->res, o->fmt, 1, 1, eng_mapping(vo->view_remap, vo->view_format));
+            vo->w = nw; vo->h = nh;
+        }
         nt++;
     }
     fprintf(stderr, "[RSX d3d12] internal resolution x%.2f (%ux%u): %u targets and %u programs rebuilt\n",
@@ -7212,6 +7282,14 @@ static const rsx_draw_backend s_engine_backend = {
 
 /* ---- public API -------------------------------------------------------------- */
 
+static void eng_release_variants(void)
+{
+    eng_refresh_clear();
+    for (u32 i = 0; i < s_bias_pso_n; i++) RELEASE(s_bias_pso[i].pso);
+    s_bias_pso_n = s_ms_open_n = s_aa_obj = 0;
+    s_ms_n = 1;
+}
+
 static void eng_release_device(void)
 {
     eng_enc_stop();
@@ -7224,6 +7302,13 @@ static void eng_release_device(void)
     RELEASE(s_overlay_hdr_pso); RELEASE(s_ovl); RELEASE(s_ovl_rtv); RELEASE(s_ovl_srv); s_ovl_w = s_ovl_h = 0;
     RELEASE(s_depth_ms_pso); RELEASE(s_depth_pack_ms_pso); RELEASE(s_zcopy_ms_pso);
     RELEASE(s_helper_vs_blob); RELEASE(s_helper_blit_blob);
+    RELEASE(s_snap_copy_ps); RELEASE(s_snap_copy_ms_ps); RELEASE(s_mv_ps);
+    RELEASE(s_arb_list);
+    for (u32 i = 0; i < ENG_ARB_RING; i++) {
+        RELEASE(s_arb_alloc[i]); s_arb_alloc_fence[i] = 0;
+        for (u32 j = 0; j < ENG_ARB_SLOTS; j++) RELEASE(s_arb[j].buf[i]);
+    }
+    memset(s_arb, 0, sizeof s_arb); s_arb_ai = 0; s_arb_clock = 0;
     RELEASE(s_rootsig); RELEASE(s_helper_rootsig);
     RELEASE(s_qheap); RELEASE(s_qread); RELEASE(s_tsheap); RELEASE(s_tsread); RELEASE(s_pheap); RELEASE(s_pread);
     for (u32 i = 0; i < ENG_FRAMES; i++) {
