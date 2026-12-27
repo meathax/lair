@@ -53,10 +53,15 @@ void func_004627C0(ppu_context* ctx) { ctx->gpr[3] = 0; }
 
 /* The main menu also runs videos as backgrounds. Only the full-screen players take a fixed
  * confirm button in addition to the player's own Cross binding. */
-static bool playing_film()
+static uint32_t mission_film()
 {
     const uint32_t manager = g_r32(g_r32(0xB52F8C - 0x7FD0)), video = manager ? g_r32(manager + 0x5C) : 0;
-    if (video && g_r32(video + 4) == 4) return true;      /* 0003C2C0: Screen: Video is up */
+    return video && g_r32(video + 4) == 4 ? video : 0;    /* 0003C2C0: Screen: Video is up */
+}
+
+static bool playing_film()
+{
+    if (mission_film()) return true;
     const uint32_t player = g_r32(g_r32(0xB5B0EC)), stream = player ? g_r32(player + 0x20) : 0;
     if (!stream) return false;
     const char* name = (const char*)vm_base + stream + 0x1D;    /* 006E7A88, 006E88CC */
@@ -71,13 +76,36 @@ static bool playing_film()
 static void scene_input(uint32_t pad, const HostPad& h)
 {
     static uint8_t seen, cross;
-    static uint32_t pending_mini;
+    static uint32_t pending_mini, pending_video, pending_player;
     /* A mapped press is already on its way through the timer thread. Don't send it twice. */
     const bool confirm = h.ui_presses[U_OK] != seen && h.presses[0] == cross;
     seen = h.ui_presses[U_OK]; cross = h.presses[0];
     const uint32_t pressed = g_r32(pad + 0x74);
-    if (away(h) || s_press) { pending_mini = 0; return; }
-    if (!confirm && !(pressed & PS_CROSS) && !pending_mini) return;
+    if (away(h) || s_press) { pending_mini = pending_video = 0; return; }
+    const bool tap = confirm || (pressed & PS_CROSS);
+    if (!tap && !pending_mini && !pending_video) return;
+
+    /* Screen: Video accepts Cross as soon as the decoder opens. Stopping
+     * there leaves the stream waiting forever for its first packet. The
+     * player sets +23E immediately after cellVdecStartSeq (006E82C4..CC).
+     * Keep the edge only for this screen and player, through startup. */
+    if (tap || pending_video) {
+        const uint32_t video = mission_film(), player = video ? g_r32(g_r32(0xB5B0EC)) : 0;
+        const uint32_t phase = player ? g_r32(player + 0x214) : 0;
+        const bool queued = pending_video && pending_video == video && pending_player == player;
+        pending_video = 0;
+        if ((queued || tap) && phase >= 1 && phase <= 3) {
+            pending_mini = 0;
+            if (!vm_base[player + 0x23E]) {
+                pending_video = video; pending_player = player;
+                g_w32(pad + 0x74, pressed & ~PS_CROSS);
+                return;
+            }
+            g_w32(pad + 0x74, pressed | PS_CROSS);
+            return;
+        }
+        if (!tap && !pending_mini) return;
+    }
 
     const uint32_t mini = g_r32(0xB51CCC);               /* 003B2954, 002C5014 */
     /* A mini scene spends four ticks setting up its camera. 002C4FBC starts it on the last one.

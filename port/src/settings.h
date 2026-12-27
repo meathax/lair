@@ -6,7 +6,7 @@ enum LairSetting {
     /* display */
     S_DISPLAY, S_WINDOW, S_RESOLUTION, S_FPS, S_VSYNC, S_ASPECT, S_HDR, S_HDR_WHITE,
     /* graphics */
-    S_AA, S_ANISO, S_SHADOWS, S_MOTION_BLUR, S_DOF, S_BLOOM, S_FOV,
+    S_AA, S_SHARPNESS, S_ANISO, S_SHADOWS, S_MOTION_BLUR, S_DOF, S_BLOOM, S_FOV,
     /* camera and flight */
     S_CAMERA, S_CONTROLS,                                  /* 0 the original's, 1 enhanced */
     S_LOOK_SPEED, S_LOOK_DIST, S_LOOK_BACK, S_INVERT_LOOK, S_TURN_SPEED, S_INVERT_FLY, S_AUTO_LEVEL, S_MOUSE_STEER,

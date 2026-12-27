@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-extern "C" { extern int g_rsx_aa, g_rsx_aniso; extern volatile int g_rsx_display_reload; }
+extern "C" { extern int g_rsx_aa, g_rsx_aniso, g_rsx_sharpness; extern volatile int g_rsx_display_reload; }
 
 static const char* const n_off_on[] = { "Off", "On" };
 static const char* const n_style[] = { "Original", "Enhanced" };
@@ -36,6 +36,7 @@ const SettingDef lair_setting_defs[S_COUNT] = {
     { "hdr_white", 200, 80, 500, 10, "HDR Brightness", "How bright ordinary white is in HDR.", nullptr, "%d nits" },
 
     { "antialiasing", 1, 0, 4, 1, "Edge Smoothing", "Smooths jagged edges. MSAA looks best, FXAA is the fastest.", n_aa },
+    { "sharpness", 40, 0, 100, 5, "Sharpness", "Brings out fine detail after edge smoothing in SDR. Set to zero for the original softness.", nullptr, "%d%%" },
     { "anisotropic", 4, 0, 4, 1, "Texture Filtering", "Keeps ground and walls sharp when seen at a low angle.", n_aniso },
     { "shadows", 2, 0, 2, 1, "Shadow Quality", "Finer, softer shadows. Takes effect the next time the game starts.", n_shadows },
     { "motion_blur", 1, 0, 1, 1, "Motion Blur", "The original's blur of the world at speed.", n_off_on },
@@ -166,6 +167,7 @@ static void video_live(void)
 {
     static const int aa[] = { 0, 1, 2, 4, 8 };
     g_rsx_aa = aa[lair_set[S_AA]]; g_rsx_aniso = 1 << lair_set[S_ANISO];
+    g_rsx_sharpness = lair_set[S_SHARPNESS];
 }
 /* A developer run may set the renderer's own switches: then the file's stay out of the way. */
 static bool own_video(void) { const char* e = getenv("LAIR_VIDEO"); return e && *e == '0'; }
@@ -199,4 +201,5 @@ void lair_setting_put(int id, int value)
     lair_set[id] = value; lair_settings_save();
     if (id <= S_HDR_WHITE) { video_env(); g_rsx_display_reload = 1; }
     if (id == S_AA || id == S_ANISO) { video_live(); g_rsx_display_reload = 1; }
+    if (id == S_SHARPNESS) g_rsx_sharpness = value;
 }

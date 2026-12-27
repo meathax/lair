@@ -428,6 +428,8 @@ static ID3D12PipelineState* s_depth_ms_pso, *s_depth_pack_ms_pso;   /* MSAA dept
 static ID3DBlob* s_helper_vs_blob; static ID3DBlob* s_helper_blit_blob; /* kept: MSAA refresh pipelines */
 static ID3D12PipelineState* s_zcopy_ms_pso;   /* MSAA depth twin -> its single-sampled target */
 static ID3D12PipelineState* s_present_pso, *s_fxaa_pso;   /* rsx_present_passes.h */
+static ID3D12PipelineState* s_sharpen_pso;
+int g_rsx_sharpness;   /* 0..100, optional SDR present filter */
 static ID3D12PipelineState* s_present_hdr_pso;   /* kPresentHdrHLSL: into an scRGB back buffer (RSX_HDR) */
 static ID3D12PipelineState* s_overlay_hdr_pso;   /* kOverlayHdrHLSL: the host overlay over it (eng_overlay_draw) */
 int rsx_aa_mode(void);                                    /* rsx_draw_engine.c */
@@ -1816,6 +1818,7 @@ static HWND eng_create_window(u32 width, u32 height, const char* title)
 
 /* ---- helper shaders: present blit, depth resolve, depth pack --------------- */
 
+#define RSX_D3D12_SHARPEN
 #include "rsx_present_passes.h"
 
 static const char kHelperHLSL[] =
@@ -2853,6 +2856,9 @@ static int eng_init_device(u32 width, u32 height)
         { ID3DBlob* pvs = eng_compile(kPresentHLSL, sizeof kPresentHLSL - 1, "vs_main", "vs_5_0", "present vs");
           ID3DBlob* pa = eng_compile(kPresentHLSL, sizeof kPresentHLSL - 1, "ps_blit_area", "ps_5_0", "present blit");
           ID3DBlob* pf = eng_compile(kPresentHLSL, sizeof kPresentHLSL - 1, "ps_fxaa", "ps_5_0", "present fxaa");
+          ID3DBlob* ps = eng_compile(kPresentHLSL, sizeof kPresentHLSL - 1, "ps_sharpen", "ps_5_0", "present sharpen");
+          if (pvs && ps) s_sharpen_pso = eng_helper_pso(pvs, ps, DXGI_FORMAT_R8G8B8A8_UNORM);
+          RELEASE(ps);
           if (pvs && pa) s_present_pso = eng_helper_pso(pvs, pa, DXGI_FORMAT_R8G8B8A8_UNORM);
           if (pvs && pf) s_fxaa_pso = eng_helper_pso(pvs, pf, DXGI_FORMAT_R8G8B8A8_UNORM);
           RELEASE(pvs); RELEASE(pa); RELEASE(pf); }
@@ -6741,6 +6747,10 @@ static void eng_submit(u32 present_surface, int wait)
                     eng_helper_t1(cpu_handle(s_plane_srv, s_srv_step, 0));
                 }
                 ppso = s_present_hdr_pso;
+            } else if (!s_headless && !s_hdr_on && s_sharpen_pso && g_rsx_sharpness > 0) {
+                const float amount = g_rsx_sharpness * 0.01f;
+                eng_helper_constants(&amount, 1);
+                ppso = s_sharpen_pso;
             }
             eng_fullscreen_pass_at(ppso, rtv, s_win_w, s_win_h,
                                    obj_srv(shown), s_headless ? NULL : lvp, s_headless ? NULL : lrect);
@@ -7209,7 +7219,7 @@ static void eng_release_device(void)
     if (s_swap && s_display == DISP_FULLSCREEN) CALL(s_swap, SetFullscreenState, FALSE, NULL);
     RELEASE(s_zero_cb); RELEASE(s_readback); s_readback_cap = 0; RELEASE(s_aux_alloc);
     RELEASE(s_stencil_srv); RELEASE(s_null_tex); RELEASE(s_blit_pso); RELEASE(s_depth_pso); RELEASE(s_depth_pack_pso);
-    RELEASE(s_present_pso); RELEASE(s_fxaa_pso); RELEASE(s_present_hdr_pso); rsx_hdr_display_release();
+    RELEASE(s_present_pso); RELEASE(s_fxaa_pso); RELEASE(s_sharpen_pso); RELEASE(s_present_hdr_pso); rsx_hdr_display_release();
     RELEASE(s_plane); RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;
     RELEASE(s_overlay_hdr_pso); RELEASE(s_ovl); RELEASE(s_ovl_rtv); RELEASE(s_ovl_srv); s_ovl_w = s_ovl_h = 0;
     RELEASE(s_depth_ms_pso); RELEASE(s_depth_pack_ms_pso); RELEASE(s_zcopy_ms_pso);

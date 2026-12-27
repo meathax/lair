@@ -2,6 +2,7 @@
  * and a calligraphic Roman in small capitals (Palatino, part of Windows). Dear ImGui draws the quads and the letters. */
 #include "lair.h"
 #include "ui.h"
+#include "ui_controls.h"
 #include "settings.h"
 #include "host_input.h"
 #include "archive.h"
@@ -25,7 +26,7 @@ enum { ACT_BUTTONS = 1000, ACT_RESET, ACT_QUIT };
 struct Page { const char* name; std::vector<int> rows; };
 static const Page k_pages[] = {
     { "Display",  { S_DISPLAY, S_WINDOW, S_RESOLUTION, S_FPS, S_VSYNC, S_ASPECT, S_HDR, S_HDR_WHITE } },
-    { "Graphics", { S_AA, S_ANISO, S_SHADOWS, S_MOTION_BLUR, S_DOF, S_BLOOM, S_FOV } },
+    { "Graphics", { S_AA, S_SHARPNESS, S_ANISO, S_SHADOWS, S_MOTION_BLUR, S_DOF, S_BLOOM, S_FOV } },
     { "Camera",   { S_CAMERA, S_LOOK_SPEED, S_MOUSE_SPEED, S_LOOK_DIST, S_LOOK_BACK, S_LOCK_VIEW, S_SHAKE, S_INVERT_LOOK } },
     { "Flight",   { S_CONTROLS, S_TURN_SPEED, S_INVERT_FLY, S_AUTO_LEVEL, S_MOUSE_STEER, S_LOCK_MODE, S_LOCK_STEER } },
     { "Controls", { S_CONTROLS, ACT_BUTTONS, S_RUMBLE, S_DEADZONE, S_CURVE } },
@@ -186,7 +187,7 @@ static void backdrop(float W, float H, float a)
 
 /* ---- navigation -------------------------------------------------------------------------------- */
 
-struct Nav { bool u[U_COUNT]; int dx, dy; bool fast; bool mouse, click, held; float mx, my; int wheel; };
+struct Nav { bool u[U_COUNT]; int dx, dy; bool fast; bool mouse, moved, click, held; float mx, my; int wheel; };
 static Nav s_nav; static bool s_lb_was;           /* the left mouse button was down */
 
 static void navigate(float dt)
@@ -201,10 +202,12 @@ static void navigate(float dt)
 
     static POINT last; static float shown; POINT p; GetCursorPos(&p); HWND own = GetForegroundWindow(); RECT rc = {};
     const bool front = lair_host_focused();
-    if (front && (abs(p.x - last.x) + abs(p.y - last.y)) > 1) shown = 3; else shown -= dt;
+    n.moved = front && (p.x != last.x || p.y != last.y);
+    if (n.moved) shown = 3; else shown -= dt;
     last = p; if (front) { ScreenToClient(own, &p); GetClientRect(own, &rc); }
     const bool lb = front && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    n.mouse = front && shown > 0 && PtInRect(&rc, p); n.held = lb && n.mouse; n.click = n.held && !s_lb_was; s_lb_was = lb; if (n.held) shown = 3;
+    if (lb) shown = 3;
+    n.mouse = front && shown > 0 && PtInRect(&rc, p); n.held = lb && n.mouse; n.click = n.held && !s_lb_was; s_lb_was = lb;
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     if (rc.right > 0 && rc.bottom > 0) { n.mx = (p.x * ds.x / rc.right - OX) / K; n.my = (p.y * ds.y / rc.bottom - OY) / K; }
     n.wheel = rsx_host_mouse_take_wheel();
@@ -222,7 +225,8 @@ static void glow(float x0, float x1, float y, float h, float a, float dt)
     if (s_glow_y < 0) s_glow_y = y; s_glow_y += (y - s_glow_y) * (1 - expf(-dt * 22));
     const float p = .82f + .18f * sinf(s_time * 5.0f), c = s_glow_y;
     strip(NULL, x0 - 20, c - h * .75f, x1 + 20, c + h * .75f, 140, rgba(255, 150, 30, .16f * a * p));
-    strip(art(T_STRIP), x0, c - h * .5f, x1, c + h * .5f, 120, art(T_STRIP) ? rgba(255, 255, 255, .92f * a * p) : gold(.85f * a * p));
+    /* The selected label starts just 26 units into the strip. Keep the dark letters on its light part. */
+    strip(art(T_STRIP), x0, c - h * .5f, x1, c + h * .5f, 24, art(T_STRIP) ? rgba(255, 255, 255, a * (.8f + .18f * p)) : gold(.9f * a));
 }
 static void prompt(float x, float y, int g, int key, const char* t, float a, bool right)
 {
@@ -241,6 +245,8 @@ static std::string value_text(int id)
 
 static void pages(float a, float dt)
 {
+    static int dragging = -1;
+    if (!s_nav.held || s_nav.click || s_nav.dy || s_nav.u[U_PREV] || s_nav.u[U_NEXT]) dragging = -1;
     title("PC Settings", a);
     /* the page names */
     float w[N_PAGES], sum = 0; for (int i = 0; i < N_PAGES; i++) { w[i] = text(0, -500, 24, 0, k_pages[i].name) + 46; sum += w[i]; }
@@ -260,7 +266,8 @@ static void pages(float a, float dt)
     const float x0 = 170, x1 = 1110, y0 = 146, y1 = 594, step = 46, top = 180;
     frame(x0, y0, x1, y1, a);
     if (s_nav.dy) row = (row + s_nav.dy + n) % n;
-    for (int i = 0; i < n; i++) if (over(x0, top + i * step - step * .5f, x1, top + i * step + step * .5f)) { static float lx, ly; if (s_nav.mx != lx || s_nav.my != ly || s_nav.click) row = i; if (i == row) { lx = s_nav.mx; ly = s_nav.my; } }
+    if (dragging < 0 && (s_nav.moved || s_nav.click))
+        for (int i = 0; i < n; i++) if (over(x0, top + i * step - step * .5f, x1, top + i * step + step * .5f)) row = i;
     glow(x0 + 14, x1 - 14, top + row * step, 36, a, dt);
 
     for (int i = 0; i < n; i++) {
@@ -276,24 +283,30 @@ static void pages(float a, float dt)
         const bool dead = needs(id) || id == S_HDR_WHITE && !lair_set[S_HDR] || id == S_WINDOW && lair_set[S_DISPLAY] != 0;
         text(210, y, 27, dead && !on ? cream(a * .4f) : c, d.label, 0, true, NULL, sh);
         const float vx0 = 640, vx1 = 1070, mid = (vx0 + vx1) * .5f; const bool number = !d.names;
+        int dx = s_nav.dx;
         if (number) {                                                            /* the game's slider: a meter and its emblem */
-            const float mx0 = vx0 + 40, mx1 = vx1 - 120, f = (lair_set[id] - d.lo) / (float)(d.hi - d.lo), px = mx0 + (mx1 - mx0) * f;
+            const float mx0 = menu::track_start, mx1 = menu::track_end, f = (lair_set[id] - d.lo) / (float)(d.hi - d.lo), px = mx0 + (mx1 - mx0) * f;
             D->AddRectFilled(P(mx0 - 3, y - 7), P(mx1 + 3, y + 7), rgba(0, 0, 0, .55f * a), 7 * K);
             if (ImTextureData* m = art(T_METER)) image(m, mx0, y - 5, px, y + 5, rgba(255, 255, 255, a), .02f, .30f, .02f + .96f * f, .70f); else D->AddRectFilled(P(mx0, y - 4), P(px, y + 4), gold(a));
             if (ImTextureData* m = art(T_CURSOR)) image(m, px - 19, y - 19, px + 19, y + 19, rgba(255, 255, 255, a)); else D->AddCircleFilled(P(px, y), 9 * K, cream(a));
             text(vx1 - 36, y, 24, c, v.c_str(), .5f, true, NULL, sh);
-            if (on && s_nav.held && over(mx0 - 20, y - step * .5f, mx1 + 20, y + step * .5f)) {
-                const float g = (s_nav.mx - mx0) / (mx1 - mx0); int nv = d.lo + (int)((g < 0 ? 0 : g > 1 ? 1 : g) * (d.hi - d.lo) + .5f); nv = d.lo + (nv - d.lo + d.step / 2) / d.step * d.step; lair_setting_put(id, nv); }
+            if (on && s_nav.click && over(x0, y - step * .5f, x1, y + step * .5f)) {
+                const auto hit = menu::slider(s_nav.mx);
+                if (hit == menu::Slider::track) dragging = id;
+                if (hit == menu::Slider::less) dx = -1;
+                if (hit == menu::Slider::more) dx = 1;
+            }
+            if (on && dragging == id) lair_setting_put(id, menu::slider_value(s_nav.mx, d.lo, d.hi, d.step));
         } else text(mid, y, 25, dead && !on ? cream(a * .4f) : c, v.c_str(), .5f, true, NULL, sh);
         if (on) {
-            const bool lo = lair_set[id] > d.lo, hi = lair_set[id] < d.hi; const float ax0 = vx0 + 8, ax1 = number ? vx1 - 92 : vx1 - 8, pulse = .8f + .2f * sinf(s_time * 6);
+            const bool lo = lair_set[id] > d.lo, hi = lair_set[id] < d.hi; const float ax0 = menu::left_arrow, ax1 = number ? menu::right_arrow : vx1 - 8, pulse = .8f + .2f * sinf(s_time * 6);
             const float s = 23;
             for (int side = 0; side < 2; side++) if (side ? hi : lo) {
                 const float cx = side ? ax1 : ax0;
                 if (art(T_LEFT) && art(T_RIGHT)) image(art(side ? T_RIGHT : T_LEFT), cx - s, y - s, cx + s, y + s, rgba(120, 26, 0, a * pulse));
                 else text(cx, y, 27, c, side ? ">" : "<", .5f);
             }
-            int dx = s_nav.dx; const bool wrap = d.names && s_nav.u[U_OK];
+            const bool wrap = d.names && s_nav.u[U_OK];
             if (s_nav.click && !number) { if (over(vx0 - 20, y - step * .5f, mid, y + step * .5f)) dx = -1; else if (over(mid, y - step * .5f, vx1 + 20, y + step * .5f)) dx = 1; }
             if (dx) lair_setting_put(id, lair_set[id] + dx * d.step);
             else if (wrap) lair_setting_put(id, lair_set[id] == d.hi ? d.lo : lair_set[id] + d.step);
@@ -315,10 +328,14 @@ static void buttons(float a, float dt)
     frame(x0, y0, x1, y1, a);
     text(210, 136, 19, gold(a), "Move"); text(cx[0], 136, 19, gold(a), "Controller", .5f); text(cx[1], 136, 19, gold(a), "Key", .5f); text(cx[2], 136, 19, gold(a), "Second Key", .5f);
     const bool cap = s_mode == M_CAPTURE;
+    bool clicked = false;
     if (!cap) {
         s_brow = (s_brow + s_nav.dy + B_COUNT) % B_COUNT; s_bcol = (s_bcol + s_nav.dx + 3) % 3;
-        for (int i = 0; i < B_COUNT; i++) for (int k = 0; k < 3; k++) if (over(cx[k] - 74, top + i * step - step * .5f, cx[k] + 74, top + i * step + step * .5f)) {
-            static float lx, ly; if (s_nav.mx != lx || s_nav.my != ly) { s_brow = i; s_bcol = k; lx = s_nav.mx; ly = s_nav.my; } }
+        if (s_nav.moved || s_nav.click)
+            for (int i = 0; i < B_COUNT; i++) for (int k = i < B_PAD ? 0 : 1; k < 3; k++)
+                if (over(cx[k] - 74, top + i * step - step * .5f, cx[k] + 74, top + i * step + step * .5f)) {
+                    s_brow = i; s_bcol = k; clicked = s_nav.click;
+                }
         if (s_brow >= B_PAD && !s_bcol) s_bcol = 1;
     }
     glow(x0 + 14, x1 - 14, top + s_brow * step, 22, a, dt);
@@ -347,7 +364,7 @@ static void buttons(float a, float dt)
     prompt(60, 676, G_B, VK_ESCAPE, "Back", a, false); prompt(1220, 676, G_A, VK_RETURN, "Change", a, true); prompt(1000, 676, G_X, VK_DELETE, "All Defaults", a, true);
     if (s_nav.u[U_BACK]) { go(M_PAGES); return; }
     if (s_nav.u[U_RESET]) { s_yes = 0; s_back = M_BUTTONS; go(M_RESET); return; }
-    if (s_nav.u[U_OK] || (s_nav.click && over(x0, top - step, x1, y1))) { lair_host_capture(true); s_mode = M_CAPTURE; }
+    if (s_nav.u[U_OK] || clicked) { lair_host_capture(true); s_mode = M_CAPTURE; }
 }
 
 static void question(float a, float dt, const char* t, const char* detail)
@@ -355,10 +372,12 @@ static void question(float a, float dt, const char* t, const char* detail)
     frame(340, 240, 940, 480, a); text(640, 292, 34, cream(a), t, .5f); wrapped(640, 336, 21, 520, cream(.85f * a), detail);
     if (s_nav.dx || s_nav.dy) s_yes = !s_yes;
     static const char* const k[2] = { "No", "Yes" };
-    for (int i = 0; i < 2; i++) { const float x = i ? 760.f : 520.f; if (over(x - 100, 400, x + 100, 450) && s_nav.mouse) s_yes = i;
+    const int hit = s_nav.mouse ? menu::choice(s_nav.mx, s_nav.my) : -1;
+    if (hit >= 0 && (s_nav.click || s_nav.moved)) s_yes = hit;
+    for (int i = 0; i < 2; i++) { const float x = menu::choice_x(i);
         if (s_yes == i) strip(art(T_STRIP), x - 110, 407, x + 110, 443, 60, art(T_STRIP) ? rgba(255, 255, 255, .92f * a) : gold(.9f * a));
         text(x, 425, 28, s_yes == i ? rgba(24, 10, 2, a) : cream(a), k[i], .5f, true, NULL, s_yes == i ? 0 : .75f); }
-    const bool ok = s_nav.u[U_OK] || (s_nav.click && over(420, 400, 860, 450)); const Mode m = s_mode, back = s_back;
+    const bool ok = s_nav.u[U_OK] || (s_nav.click && hit >= 0); const Mode m = s_mode, back = s_back;
     if (s_nav.u[U_BACK] || (ok && !s_yes)) { if (back == M_CLOSED) close_menu(); else go(back); return; }
     if (!ok) return;
     if (m == M_QUIT) { ps3_host_quit("the player quit"); return; }
@@ -407,10 +426,10 @@ static void line_page(float a)
     const float w = text(640, 238, 30, cream(a), s_line.c_str(), .5f, false);
     if (fmodf(s_time, 1.0f) < .55f) D->AddRectFilled(P(642 + w * .5f, 222), P(644 + w * .5f, 254), gold(a));
 
-    s_ky = (s_ky + s_nav.dy + 5) % 5; s_kx = (s_kx + s_nav.dx + 10) % 10; int hit = -1;
+    s_ky = (s_ky + s_nav.dy + 5) % 5; s_kx = menu::keyboard_column(s_kx, s_ky, s_nav.dx); int hit = -1;
     for (int y = 0; y < 5; y++) for (int x = 0; x < (y < 4 ? 10 : 4); x++) {
         const float cw = y < 4 ? 64.f : 160.f, cx = 320 + (x + .5f) * cw, cy = 316 + y * 58.f;
-        if (over(cx - cw * .5f, cy - 27, cx + cw * .5f, cy + 27)) { s_ky = y; s_kx = y < 4 ? x : x * 5 / 2 + 1; if (s_nav.click) hit = y * 10 + x; }
+        if ((s_nav.moved || s_nav.click) && over(cx - cw * .5f, cy - 27, cx + cw * .5f, cy + 27)) { s_ky = y; s_kx = y < 4 ? x : x * 5 / 2 + 1; if (s_nav.click) hit = y * 10 + x; }
         const bool on = y == s_ky && (y < 4 ? x == s_kx : x == s_kx * 2 / 5) && (!kb || s_nav.mouse);
         if (on && s_nav.u[U_OK]) hit = y * 10 + x;
         if (on) strip(art(T_STRIP), cx - cw * .5f, cy - 20, cx + cw * .5f, cy + 20, cw * .3f, art(T_STRIP) ? rgba(255, 255, 255, .92f * a) : gold(.85f * a));
