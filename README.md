@@ -1,21 +1,52 @@
 # Lair for PC
 
-A native Windows version of *Lair* (PlayStation 3, Factor 5, 2007), made by static recompilation: the game's own PowerPC
-and SPU programs are translated to C and C++, compiled, and run on a runtime that replaces the console's system software.
-Graphics are drawn with Direct3D 12.
+> [Visit my Patreon](https://www.patreon.com/cw/Meathax) for updates on my projects! Your support keeps these ports coming!
+>
+> [Join the Sloppy Goblins](https://discord.gg/aeMXqasU5) discord for updates and news!
 
-## Playing
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-1. Start `Lair.exe`. The first time it asks for your copy of the game (USA disc BCUS98112: a decrypted `.iso` or its folder) and copies what it needs.
-2. From then on `Lair.exe` starts the game.
+A native Windows version of *Lair* (PlayStation 3, Factor 5, 2007): the dragon-riding war game with modern flight controls, a camera that follows the flight, unlocked frame rates and resolutions up to 8K, drawn with Direct3D 12.
 
-**F1**, or both sticks pressed (L3+R3), opens PC SETTINGS. It is also in the options menu and the pause menu.
+| | |
+|---|---|
+| ![A dragon over the Maelstrom](screenshots/flight.jpg) | ![Flight between drifting rocks](screenshots/rocks.jpg) |
+| ![Asylia](screenshots/valley.jpg) | ![A war beast at a watchtower in Asylia](screenshots/beacon.jpg) |
+| ![A giant flying beast above the coast](screenshots/manta.jpg) | ![PC Settings page in the game](screenshots/settings.jpg) |
 
-In **Graphics**, **Sharpness** brings out fine detail in SDR while protecting smoothed edges. It defaults to 40%. Set it to 0% to turn sharpening off.
-Changes take effect immediately. HDR uses its own output path.
+> [!IMPORTANT]
+> Bring your own copy of **Lair, USA disc BCUS98112**. No game data is included: no disc files, art, music or films. Setup copies what it needs from your disc image or folder.
 
-Press **A (Cross)** or **Enter** to skip a cinematic, even on the first viewing. An early press during mission movie
-startup is remembered until decoding begins. The next scene may still need time to load.
+## Key features
+
+- **Native code** - the game's PowerPC and SPU programs are statically recompiled to C and C++. No emulator, no interpreter.
+- **Enhanced flight controls** - fly with the left stick or the mouse, look around with the right, and flap, brake, dash, dodge and turn on buttons of their own. The original scheme is one setting away.
+- **Enhanced camera** - follows turns and dives, keeps a locked target in view, with adjustable distance, speed and shake, or the original PS3 camera.
+- **Frame rates from 30 to 240, or unlimited** - turns and game speed stay the same at every rate.
+- **Up to 8K** - with MSAA up to 8x or FXAA, 16x anisotropic filtering, sharper shadows, SDR sharpening, HDR and wide screens.
+- **Your picture** - field of view, bloom, motion blur and depth of field each have their own setting.
+- **Rumble** - the game's own effects, which the PS3 version asks for but never played, and the hits your dragon takes.
+- **PC SETTINGS in the game** - press **F1** or both sticks (L3+R3) at any time; most changes take effect at once.
+- **Controllers, keyboard and mouse** - Xbox, PlayStation and other pads through SDL3.
+- **Skip any film** - even on the first viewing, with A (Cross) or Enter.
+
+## Play
+
+You need:
+
+- Windows 10 (1903) or 11, 64-bit
+- a processor with AVX2 and a graphics card with Direct3D 12
+- 26 GB of free space
+- your copy of the game: a `.iso` or the folder with `PS3_GAME`
+- [RPCS3](https://rpcs3.net) with the PS3 firmware installed, once, because the disc's program file is encrypted (or an `EBOOT.elf` you have already decrypted with it)
+
+**With RecompLauncher:** choose your copy of the game in Easy Setup. The PC settings, saves and logs are then on the game's page.
+
+**Without it:** extract the ZIP to a folder of your own and run `Lair.exe`. The first start asks for your copy; from then on it starts the game.
+
+Saves, `Lair.ini`, shaders and logs are kept beside `Lair.exe`, or in the launcher's data folder for the game. The port never updates itself. It is a Windows program; Linux and the Steam Deck through Proton are untested.
+
+The first visit to a level builds its shaders and can stutter.
 
 | In flight | Controller | Keyboard and mouse |
 |---|---|---|
@@ -28,36 +59,57 @@ startup is remembered until decoding begins. The next scene may still need time 
 | Fire | X (Square) | Left mouse button, R |
 | Strike | B (Circle) | F |
 | Mount, drop, feed | Y (Triangle) | E |
-| Lock on: hold. Pick up: tap | LB (L1) | Right mouse button |
+| Lock on or pick up | LB (L1) | Right mouse button |
 | Dash. With the stick to one side: dodge | RB (R1) | Q |
 | Half turn | Left stick pressed (L3) | X |
 | Camera behind the dragon: tap. Show the objective: hold | Right stick pressed (R3) | C |
 
-With Enhanced controls and camera, leave **Lock-On Camera** on for these shortcuts.
+During a lock with **Lock-On Camera** on, hold **R3** or **C** to check the flight path. For repeated shake actions while latched on, hold **B (Circle)** or **F**.
 
-| While locked on | Controller | Keyboard and mouse |
+| Option | What it does |
+|---|---|
+| `--data=FOLDER` | Keeps the game's files, saves, caches, logs and `Lair.ini` there, not beside the program |
+| `--prepare --game=COPY [--program=RPCS3_OR_ELF]` | Runs the setup without a window, with its progress as text |
+
+## Build from source
+
+Windows, with the Visual Studio 2022 C++ build tools, CMake and Ninja. Put these in the project folder:
+
+- `tools/llvm/`: [LLVM 22.1.8](https://github.com/llvm/llvm-project/releases), and `tools/venv/`: a Python 3.12 virtual environment
+- `port/third_party/sdl3/lib/`: `SDL3.dll` and `SDL3.lib` from the [SDL 3.4.22](https://github.com/libsdl-org/SDL/releases) package for Visual C++ (x64)
+- `work/elf/EBOOT.elf`: the disc's `PS3_GAME/USRDIR/EBOOT.BIN`, decrypted with RPCS3 (Utilities, Decrypt PS3 Binaries)
+
+Translate the game's code, then build:
+
+```powershell
+tools\venv\Scripts\python.exe port\tools\lift_ppu.py work\elf\EBOOT.elf work\lift\ppu
+tools\venv\Scripts\python.exe port\tools\lift_spu.py work\elf\EBOOT.elf work\lift\spu_mix
+.\scripts\build.ps1 -Release
+```
+
+`Lair.exe` is then in `build\release`. Without `-Release` you get the developer form, with a console and symbols, in `build\port`. `scripts\package.py VERSION` puts the release form in a ZIP for RecompLauncher.
+
+After adding or removing a function in `port/src` that replaces one of the game's, translate the main program again; the build says so.
+
+`work/` and `build/` hold data from the game or made from it and must never be published. A built `Lair.exe` contains code translated from the game's program, though none of its data: anyone who shares it should know that.
+
+## Credits and license
+
+*Lair* is by Factor 5 and Sony Computer Entertainment. This is an unofficial port, built with AI-assisted coding and automated tests, and not affiliated with either.
+
+| Part | From | License |
 |---|---|---|
-| Choose a visible target or part in a direction | Flick the right stick | Swipe the mouse |
-| Cycle to another enemy, even if the marks overlap | Tap R3 | Tap C |
-| Check the flight path without dropping the lock | Hold R3 | Hold C |
+| Recompiler and runtime (`port/sdk`, changed) | [dysasm/ps3recomp-ce](https://github.com/dysasm/ps3recomp-ce), from [sp00nznet/ps3recomp](https://github.com/sp00nznet/ps3recomp) | [MIT](port/sdk/LICENSE) |
+| ATRAC3plus decoder | FFmpeg, as extracted by PPSSPP | [LGPL 2.1](port/sdk/third_party/at3_standalone/COPYING.LGPLv2.1) |
+| Controllers | SDL 3.4.22 | [zlib](port/third_party/sdl3/LICENSE.txt) |
+| Settings page | Dear ImGui 1.92.9b | [MIT](port/third_party/imgui/LICENSE.txt) |
+| Archives | zlib 1.3.1 | [zlib](port/third_party/zlib/LICENSE) |
 
-Without a lock, hold **R3** or **C** to find the objective. If the objective itself is targetable, the marker favours
-it while you're looking at it. Moving the camera manually cancels that preference. On the ground, R3 or C also centres
-the camera. For repeated shake actions while latched on, hold **B (Circle)** or **F**.
+The game, its art and its audio belong to their rights holders; this source grants no right to redistribute them.
 
-*Flight Camera* and *Flight Controls* in PC SETTINGS switch independently between Enhanced and Original. The game shows
-its original PlayStation button pictures. See the [flight report](docs/FLIGHT.md) for the changes and test results.
+## My other PC Recompilation projects
 
-## Developing
-
-`scripts/build.ps1` builds, `scripts/run.ps1` runs without a window. See [docs/PORTING.md](docs/PORTING.md) for how the port
-is made, [docs/STATUS.md](docs/STATUS.md) for what works, and [docs/SOURCES.md](docs/SOURCES.md) for the projects it builds on.
-
-This repository holds source code only. To build, you also need, in the project folder:
-
-- `port/third_party/sdl3/lib/`: `SDL3.dll` and `SDL3.lib` from the SDL 3.4.22 release for Visual C++ (x64);
-- `tools/llvm/`: LLVM 22.1.8, and `tools/venv/`: Python 3.12 with Pillow, numpy and capstone;
-- your own copy of the game, extracted and translated as [docs/PORTING.md](docs/PORTING.md) describes.
-
-`rom/`, `work/` and `build/` hold data from the game or made from it. They must never be published. The program itself contains
-code translated from the game's executable, though none of its data: anyone who shares it should know that.
+- **Smash T.V. Enhanced PC Recompilation** — https://github.com/meathax/smashport
+- **Sin & Punishment: Star Successor PC Recompiled** — https://github.com/meathax/sinandpun
+- **In the Hunt Enhanced PC Recompilation** — https://github.com/meathax/inthehunt
+- **Gauntlet: Dark Legacy - Enhanced, Native PC Recompilation** — https://github.com/meathax/gauntletdarkleg
