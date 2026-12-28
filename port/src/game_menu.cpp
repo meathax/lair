@@ -16,9 +16,10 @@
 void func_0064ADC4_lifted(ppu_context* ctx);       /* (graph, name, root, copy) build a graph from its definition */
 void func_00712774_lifted(ppu_context* ctx);       /* the behaviour that pushes or pops a menu */
 void func_0068ACE8_lifted(ppu_context* ctx);       /* (texts, name) -> entry {char* name, u16* text, f32 scale, u32 flags, u32 line} */
+void func_0071BC34_lifted(ppu_context* ctx);       /* (menu input, f1 seconds) buttons, their repeat, and the idle time that starts the trailer */
 void func_0044C134(ppu_context* ctx);              /* operator new */
 
-enum { BLOCK = 0x1000, MENUS = 4 };
+enum { BLOCK = 0x1000, MENUS = 2 };
 static NodePool s_pool[MENUS]; static NodePool* P;
 
 uint32_t lair_guest_new(ppu_context* ctx, uint32_t size)
@@ -104,7 +105,7 @@ static void film_controls(ppu_context* ctx, const char* name, uint32_t top)
 
 static void patch(ppu_context* ctx, const char* name, uint32_t root)
 {
-    static const char* const menus[MENUS] = { "Pause", "PauseOptions", "Options", "Main" };
+    static const char* const menus[MENUS] = { "Pause", "Main" };
     int m = 0; std::string n(name); if (const size_t dot = n.find('.'); dot != std::string::npos) n.resize(dot);
     if (root) film_controls(ctx, n.c_str(), g_r32(root + 0x84));
     if (root) lair_prompt_layout(ctx, n.c_str(), g_r32(root + 0x84));
@@ -116,16 +117,14 @@ static void patch(ppu_context* ctx, const char* name, uint32_t root)
         const uint32_t first = node_find(top, "Btn: abort mission"), like = node_find(top, "Btn: options");
         if (first && like) { const uint32_t b = button_like(like, "Btn: PC Settings", "lair/pc_settings", "LairPC"); node_after(first, b); ok = b != 0;
             if (const uint32_t y = node_var(first, "igui_CommonElement.Position.y")) if (ok) g_wf(y + 0xC, g_rf(y + 0xC) - .05f); }
-    } else if (m == 3) {                                                        /* the PlayStation network entry has nothing behind it */
-        const uint32_t online = node_find(top, "Btn: Sony Online");
-        if (online) {
-            const uint32_t like = node_find(top, "Btn: Options"), b = like ? button_like(like, "Btn: Quit", "lair/quit", "LairQuit") : 0;
-            if (b) { g_w32(online + 4, g_r32(b + 4)); g_w32(online + 0xC, g_r32(b + 0xC)); ok = true; }
+    } else {                                                                    /* also upwards: Quit, Extras, PC Settings, Options, Start */
+        const uint32_t online = node_find(top, "Btn: Sony Online"), extras = node_find(top, "Btn: Extras"), like = node_find(top, "Btn: Options");
+        const uint32_t quit = online && extras && like ? button_like(like, "Btn: Quit", "lair/quit", "LairQuit") : 0;
+        const uint32_t pc = quit ? button_like(like, "Btn: PC Settings", "lair/pc_settings", "LairPC") : 0;
+        if (pc) {                                                               /* the PlayStation network entry has nothing behind it */
+            g_w32(online + 4, g_r32(quit + 4)); g_w32(online + 0xC, g_r32(quit + 0xC));
+            node_after(extras, pc); ok = true;
         }
-    } else {
-        const uint32_t reset = node_find(top, "Btn: Reset");
-        if (reset) { const uint32_t b = button_like(reset, "Btn: PC Settings", "lair/pc_settings", "LairPC"); node_after(reset, b); ok = b != 0; }
-        if (const uint32_t music = node_find(top, "Btn: Music Slider")) if (const uint32_t y = node_var(music, "igui_CommonElement.Position.y")) if (ok) g_wf(y + 0xC, g_rf(y + 0xC) + .06f);
     }
     fprintf(stderr, "[menu] %s: %s (%u bytes)\n", menus[m], ok ? "own entry added" : "not as expected, left alone", P->at - (P->end - BLOCK));
 }
@@ -146,6 +145,13 @@ void func_00712774(ppu_context* ctx)
         return;
     }
     func_00712774_lifted(ctx);
+}
+
+/* No idle time passes under a page of ours: the main menu would start its trailer behind PC SETTINGS after 45 seconds. */
+void func_0071BC34(ppu_context* ctx)
+{
+    if (lair_ui_open) ctx->fpr[1] = 0;
+    func_0071BC34_lifted(ctx);
 }
 
 /* --- texts ------------------------------------------------------------------------------- */
