@@ -58,14 +58,6 @@ void func_002DBC14(ppu_context* ctx)
     feel(object, effect);
 }
 
-/* A part of the player's object (+24: the list of them) by its type. */
-static uint32_t part(uint32_t object, uint32_t type)
-{
-    const uint32_t list = object + 0x24; uint32_t n = object ? g_r32(list) : 0;
-    for (int i = 0; i < 100 && n && n != list; i++, n = g_r32(n)) { const uint32_t p = g_r32(n + 8); if (p && g_r32(p + 0x10) == type) return p; }
-    return 0;
-}
-
 /* Once per frame of flight. Health: +24 (of 1000), before it +28, a shield (of 100) that grows back. Fire takes a little in every
  * frame, a ball of fire tens at once: the losses are added up and forgotten within a third of a second, the same at any frame rate.
  * The fury (+28, full at the whole number in [+F0]) decides whether the game offers a finishing move: a light tap when it is full. */
@@ -74,7 +66,7 @@ void lair_flight_hurt(uint32_t c)
     static const uint32_t HEALTH = 0x029D8625, FURY = 0x73CBD55A;
     static uint32_t who, health, fury; static float had, sum; static bool full;
     if (who != c || !health || g_r32(health + 0x10) != HEALTH || (fury && g_r32(fury + 0x10) != FURY)) {
-        const uint32_t p = g_r32(c + 0x10); who = c; health = part(p, HEALTH); fury = part(p, FURY);
+        const uint32_t p = g_r32(c + 0x10); who = c; health = g_part(p, HEALTH); fury = g_part(p, FURY);
         had = health ? g_rf(health + 0x24) + g_rf(health + 0x28) : 0; sum = 0; full = true;
     }
     if (health && g_r32(health + 0x10) == HEALTH) {

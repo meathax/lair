@@ -48,6 +48,7 @@ static struct {
     uint32_t cam; uint8_t kept[0x60]; float kept_fov;                  /* the game's own values while ours are in their place */
     bool on; Follow push, kick, close, ahead_y, ahead_p; float was_v, calm_for; Follow yaw, pitch, roll, dist, high, reach, share, fov, look_y, look_p, turn_y, turn_p, body[3]; float was_y, was_p, rate_y, rate_p, idle, free_for, impact; V3 at, eye, see;
     bool lock, unwind; Follow lead, rise; float was_b, was_e, round; Follow lock_y, lock_p; float flick_x, flick_y; bool flick_ready;
+    V3 offset;
     float view_fov, view_bank, centre_for, avoid; uint64_t tracking, centre_target;
     bool centre_down; uint8_t centre_press;
 } s;
@@ -379,6 +380,29 @@ static V3 body_shift(ppu_context* ctx, uint32_t c, V3 pos, V3 u, V3 f)
     return n > slack && n < 45 ? o * (1 - slack / n) : V3{ 0, 0, 0 };
 }
 
+/* Built by 0017F798 and returned at 0016FCC8. The player and rider are
+ * excluded, which matters when looking back through the wings. */
+uint32_t lair_flight_filter()
+{
+    const uint32_t skip = g_r32(0xB50250 - 0x7E7C);
+    return skip && g_r32(skip) ? skip : 0;
+}
+
+/* A deck or parapet can be solid to flight but transparent to the usual
+ * camera query. Apply the same test to the final orbit and its wider preview. */
+static float camera_path(const ppu_context* ctx, uint32_t c, V3 from, V3 dir, float distance, float radius)
+{
+    const float room = lair_sweep(ctx, c, from, dir, distance, radius);
+    const uint32_t skip = lair_flight_filter();
+    if (!skip || room < .01f || !TUNE("camdecks", 1)) return room;
+    const float solid = lair_sweep(ctx, c, from, dir, room, radius, nullptr, skip);
+#ifdef LAIR_DEV
+    if (solid < room && TUNE("hlog", 0))
+        printf("[obstacle] camera %.2f solid %.2f radius %.2f\n", room, solid, radius);
+#endif
+    return solid;
+}
+
 static float s_jolt, s_jolted;
 void lair_camera_jolt(float angle) { if (angle > s_jolt) { s_jolt = angle; s_jolted = 0; } }
 void lair_camera_approach(float strength)
@@ -401,6 +425,7 @@ static void flight(ppu_context* ctx, uint32_t cam)
         HostPad h; lair_host_pad_peek(&h);
         s.centre_press = h.presses[9]; s.centre_down = false; s_objective.sought = 0;
         s.free_for = s.impact = s_jolt = 0;
+        s.offset = {};
         s.on = true; s_aim.on = false; s.at = pos; s.lock = s.unwind = false; s.idle = s.round = 0; s.was_y = yaw; s.was_p = pitch; s.turn_y.set(0); s.turn_p.set(0); for (Follow& b : s.body) b.set(0); s.high.set(TUNE("height", 5)); s.yaw.set(yaw); s.pitch.set(pitch); s.roll.set(0); s.dist.set(away); s.reach.set(1); s.share.set(1); s.look_y.set(0); s.look_p.set(0); s.rate_y = s.rate_p = 0; s.fov.set(g_rf(cam + 0x148)); s.push.set(0); s.kick.set(0); s.close.set(0); s.ahead_y.set(0); s.ahead_p.set(0); s.was_v = speed; s.calm_for = 0;
     }
     const V3 moved = body_shift(ctx, c, pos, u, f); const float ease = TUNE("bodylag", .15f);
@@ -467,7 +492,7 @@ static void flight(ppu_context* ctx, uint32_t cam)
         fwd = { sinf(y) * cp, -sinf(p), cosf(y) * cp };
         up = { fwd.y * right.z - fwd.z * right.y, fwd.z * right.x - fwd.x * right.z, fwd.x * right.y - fwd.y * right.x };
         from = pos + up * TUNE("pivot", 3.0f); way = pos + up * s.high.v - fwd * s.dist.v - from; full = len(way); way = way * (1 / full);
-        return can = hull ? lair_sweep(ctx, c, from, way, full, TUNE("ball", 1.2f)) / full : 1;
+        return can = hull ? camera_path(ctx, c, from, way, full, TUNE("ball", 1.2f)) / full : 1;
     };
     float share = s.share.v; place(share);                                 /* one steady step a frame; between .8 and .9 it rests */
     if (s.pitch.v + s.look_p.v > -.05f) share = fminf(share + 1.5f * dt, 1);
@@ -480,9 +505,45 @@ static void flight(ppu_context* ctx, uint32_t cam)
     /* If the pivot touches the wall, retry with a smaller sphere. Never
      * reuse last frame's distance through an obstruction, even for one frame. */
     float hard = can;
-    if (hard < .05f) hard = lair_sweep(ctx, c, from, way, full, .35f) / full;
-    float soft = hull ? fminf(hard, lair_sweep(ctx, c, from, way, full, TUNE("ball2", 2.6f)) / full) : 1;
-    if (soft < .15f && hard > .5f) soft = hard;                            /* the wide ball began inside the ground or a wall beside the dragon */
+    if (hard < .05f) hard = camera_path(ctx, c, from, way, full, .35f) / full;
+    /* The raised pivot itself can catch under a spar. Before rushing
+     * into the dragon, try the same eye from the body centre. If necessary
+     * move the eye a little around the edge. Only use a tested line, and
+     * test the return path too as the offset decays. */
+    if (hull && (hard < .68f || len(s.offset) > .05f) && TUNE("camclear", 1)) {
+        const V3 goal = from + way * full;
+        V3 shift = {};
+        [[maybe_unused]] const float old = hard;
+        [[maybe_unused]] bool moved_pivot = false;
+        auto try_eye = [&](V3 bias, float gain) {
+            const V3 path = goal + bias - s.at;
+            const float d = len(path);
+            if (d < 1) return;
+            const V3 dir = path * (1 / d);
+            const float clear = camera_path(ctx, c, s.at, dir, d, .75f) / d;
+            if (clear < hard + gain) return;
+            hard = clear; from = s.at; way = dir; full = d;
+            shift = bias; moved_pivot = true;
+        };
+        if (len(s.offset) > .05f) try_eye(s.offset * expf(-dt / .16f), 0);
+        if (hard < .68f) try_eye({}, .06f);
+        if (hard < .68f) {
+            const float step = fminf(4.5f, s.dist.v * .18f);
+            try_eye(up * -step, .15f);
+            if (hard < .68f) try_eye(right * step, .15f);
+            if (hard < .68f) try_eye(right * -step, .15f);
+            if (hard < .68f) try_eye(up * step, .15f);
+        }
+        s.offset = shift;
+#ifdef LAIR_DEV
+        if (moved_pivot && TUNE("hlog", 0))
+            printf("[clearance] pivot %.3f centre %.3f offset %.2f\n", old, hard, len(shift));
+#endif
+    } else s.offset = {};
+    float soft = hull ? fminf(hard, camera_path(ctx, c, from, way, full, TUNE("ball2", 2.6f)) / full) : 1;
+    /* A nearby rail can touch only the wide preview. Limit how much
+     * framing that hint alone may take away. The hard limit always wins. */
+    soft = fmaxf(soft, hard - .22f);
     if (soft < s.reach.v) { s.reach.to(soft, .12f, dt); s.free_for = 0; } else if ((s.free_for += dt) > .2f) s.reach.to(soft, .6f, dt); else s.reach.speed = 0;
     if (s.reach.v > hard) s.reach.set(hard);
     const V3 at = from + way * (full * clampf(s.reach.v, 0, hard));
@@ -557,7 +618,7 @@ static void glide(ppu_context* ctx, uint32_t cam, bool mine)
                 const float distance = len(path);
                 if (distance > .01f && TUNE("hull", 1)) {
                     const V3 dir = path * (1 / distance);
-                    eye = pivot + dir * lair_sweep(ctx, s.ctl, pivot, dir, distance, .35f);
+                    eye = pivot + dir * camera_path(ctx, s.ctl, pivot, dir, distance, .35f);
                 }
                 s.eye = eye;
                 s.see = unit(between(s.see, g.fwd, k, g.side));

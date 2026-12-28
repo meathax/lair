@@ -45,6 +45,19 @@ static inline void     g_w32(uint32_t ea, uint32_t v) { v = __builtin_bswap32(v)
 static inline float    g_rf(uint32_t ea) { uint32_t v = g_r32(ea); float f; __builtin_memcpy(&f, &v, 4); return f; }
 static inline void     g_wf(uint32_t ea, float f) { uint32_t v; __builtin_memcpy(&v, &f, 4); g_w32(ea, v); }
 
+/* Component by type in a NODE's intrusive child list. */
+static inline uint32_t g_part(uint32_t parent, uint32_t type)
+{
+    if (!parent) return 0;
+    const uint32_t list = parent + 0x24;
+    uint32_t n = g_r32(list);
+    for (int i = 0; i < 100 && n && n != list; i++, n = g_r32(n)) {
+        const uint32_t p = g_r32(n + 8);
+        if (p && g_r32(p + 0x10) == type) return p;
+    }
+    return 0;
+}
+
 /* A hook that calls the game's own functions does it on a copy of the registers. The copy has to be the thread's current
  * context as long as it lives: the game's atomic writes look their reservation up there, and with the wrong context they
  * fail for ever (the thread spins on a free lock). */
