@@ -72,19 +72,6 @@ static SysutilEvent s_event_queue[SYSUTIL_EVENT_QUEUE_SIZE];
 static int          s_event_head = 0;  /* next read */
 static int          s_event_tail = 0;  /* next write */
 
-void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
-{
-    int next = (s_event_tail + 1) % SYSUTIL_EVENT_QUEUE_SIZE;
-    if (next == s_event_head) {
-        printf("[cellSysutil] event queue full — dropping status=0x%X\n", status);
-        return;
-    }
-    s_event_queue[s_event_tail].slot   = slot;
-    s_event_queue[s_event_tail].status = status;
-    s_event_queue[s_event_tail].param  = param;
-    s_event_tail = next;
-}
-
 /* Dialog and other one-shot completions carry their own OPD, rather than a
  * registered sysutil slot. Detach one batch before invoking guest code so a
  * callback may safely enqueue another completion for the next poll. */
@@ -99,6 +86,22 @@ static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;
 #define COMPLETION_LOCK() pthread_mutex_lock(&s_completion_lock)
 #define COMPLETION_UNLOCK() pthread_mutex_unlock(&s_completion_lock)
 #endif
+
+void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
+{
+    COMPLETION_LOCK();
+    int next = (s_event_tail + 1) % SYSUTIL_EVENT_QUEUE_SIZE;
+    if (next == s_event_head) {
+        COMPLETION_UNLOCK();
+        printf("[cellSysutil] event queue full — dropping status=0x%X\n", status);
+        return;
+    }
+    s_event_queue[s_event_tail].slot   = slot;
+    s_event_queue[s_event_tail].status = status;
+    s_event_queue[s_event_tail].param  = param;
+    s_event_tail = next;
+    COMPLETION_UNLOCK();
+}
 /* MinGW GCC ignores __declspec(thread), so it is for MSVC only. */
 #if defined(_MSC_VER)
 #define COMPLETION_TLS __declspec(thread)
@@ -179,17 +182,18 @@ s32 cellSysutilRegisterCallback(s32 slot, CellSysutilCallback func, void* userda
     if (slot < 0 || slot >= CELL_SYSUTIL_MAX_CALLBACKS)
         return CELL_SYSUTIL_ERROR_NUM;
 
+    COMPLETION_LOCK();
     if (func_addr == 0) {
         /* Treat as Unregister — matches observed game behaviour. */
         s_callbacks[slot].guest_opd  = 0;
         s_callbacks[slot].userdata   = 0;
         s_callbacks[slot].registered = 0;
-        return CELL_OK;
+    } else {
+        s_callbacks[slot].guest_opd  = func_addr;
+        s_callbacks[slot].userdata   = userdata_addr;
+        s_callbacks[slot].registered = 1;
     }
-
-    s_callbacks[slot].guest_opd  = func_addr;
-    s_callbacks[slot].userdata   = userdata_addr;
-    s_callbacks[slot].registered = 1;
+    COMPLETION_UNLOCK();
 
     return CELL_OK;
 }
@@ -201,9 +205,11 @@ s32 cellSysutilUnregisterCallback(s32 slot)
     if (slot < 0 || slot >= CELL_SYSUTIL_MAX_CALLBACKS)
         return CELL_SYSUTIL_ERROR_NUM;
 
+    COMPLETION_LOCK();
     s_callbacks[slot].guest_opd  = 0;
     s_callbacks[slot].userdata   = 0;
     s_callbacks[slot].registered = 0;
+    COMPLETION_UNLOCK();
 
     return CELL_OK;
 }
@@ -254,19 +260,28 @@ s32 cellSysutilCheckCallback(void)
      * Stops when the queue empties OR when no guest caller is installed
      * (in which case we drop pending events to avoid stalling).
      */
-    while (s_event_head != s_event_tail) {
-        SysutilEvent e = s_event_queue[s_event_head];
+    for (;;) {
+        SysutilEvent e;
+        uint32_t opd = 0, ud = 0;
+        COMPLETION_LOCK();
+        if (s_event_head == s_event_tail) {
+            COMPLETION_UNLOCK();
+            break;
+        }
+        e = s_event_queue[s_event_head];
         s_event_head = (s_event_head + 1) % SYSUTIL_EVENT_QUEUE_SIZE;
+        if (e.slot >= 0 && e.slot < CELL_SYSUTIL_MAX_CALLBACKS && s_callbacks[e.slot].registered) {
+            opd = s_callbacks[e.slot].guest_opd;
+            ud  = s_callbacks[e.slot].userdata;
+        }
+        COMPLETION_UNLOCK();
 
-        if (e.slot < 0 || e.slot >= CELL_SYSUTIL_MAX_CALLBACKS) continue;
-        if (!s_callbacks[e.slot].registered) continue;
-        if (!s_callbacks[e.slot].guest_opd) continue;
-
+        if (!opd) continue;
         if (g_ps3_guest_caller) {
-            g_ps3_guest_caller(s_callbacks[e.slot].guest_opd,
+            g_ps3_guest_caller(opd,
                                (uint64_t)e.status,
                                (uint64_t)e.param,
-                               (uint64_t)s_callbacks[e.slot].userdata,
+                               (uint64_t)ud,
                                0, 0, 0, 0, 0);
         }
     }

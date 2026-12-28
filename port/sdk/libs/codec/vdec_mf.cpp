@@ -116,12 +116,17 @@ static bool set_output_type(VdecFf* d)
         UINT32 w = 0, h = 0, num = 0, den = 0;
         MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &w, &h);
         MFGetAttributeRatio(t, MF_MT_FRAME_RATE, &num, &den);
-        UINT32 stride = 0;
-        if (FAILED(t->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride)) || !stride) stride = w;
+        UINT32 stride_u = 0;
+        if (FAILED(t->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_u)) || (INT32)stride_u <= 0) stride_u = w;
+        const u32 stride = stride_u < w ? w : stride_u;
         d->w = w; d->h = h; d->coded_h = h; d->stride = stride; d->crop_x = d->crop_y = 0;
         d->ticks = num && den ? (u32)((90000ull * den + num / 2) / num) : 0;
         MFVideoArea a = {}; UINT32 got = 0;
-        if (SUCCEEDED(t->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&a, sizeof a, &got)) && a.Area.cx > 0 && a.Area.cy > 0) {
+        if (SUCCEEDED(t->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8*)&a, sizeof a, &got)) &&
+            got >= sizeof a && a.OffsetX.value >= 0 && a.OffsetY.value >= 0 &&
+            a.Area.cx > 0 && a.Area.cy > 0 &&
+            (u32)a.OffsetX.value + (u32)a.Area.cx <= stride &&
+            (u32)a.OffsetY.value + (u32)a.Area.cy <= h) {
             d->crop_x = (u32)a.OffsetX.value; d->crop_y = (u32)a.OffsetY.value;
             d->w = (u32)a.Area.cx; d->h = (u32)a.Area.cy;
         }
@@ -156,11 +161,13 @@ extern "C" VdecFf* vdec_ff_open(u32 codec_type)
             at->Release();
         }
         IMFMediaType* t = nullptr;
-        MFCreateMediaType(&t);
-        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        hr = d->mft->SetInputType(0, t, 0);
-        t->Release();
+        hr = MFCreateMediaType(&t);
+        if (SUCCEEDED(hr) && t) {
+            t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+            hr = d->mft->SetInputType(0, t, 0);
+            t->Release();
+        }
         if (SUCCEEDED(hr) && !set_output_type(d)) hr = E_FAIL;
     }
     if (FAILED(hr)) {
@@ -236,7 +243,8 @@ extern "C" int vdec_ff_decode(VdecFf* d, const u8* au, u32 size, u32 token, vdec
     begin_stream(d);
     IMFSample* s = nullptr; IMFMediaBuffer* b = nullptr; BYTE* p = nullptr;
     if (FAILED(MFCreateSample(&s)) || FAILED(MFCreateMemoryBuffer(size, &b))) { drop(s); return -1; }
-    b->Lock(&p, nullptr, nullptr); const u32 used = copy_valid_nals(p, au, size); b->Unlock(); b->SetCurrentLength(used);
+    if (FAILED(b->Lock(&p, nullptr, nullptr)) || !p) { drop(b); drop(s); return -1; }
+    const u32 used = copy_valid_nals(p, au, size); b->Unlock(); b->SetCurrentLength(used);
     if (!used) { b->Release(); s->Release(); return -1; }
     s->AddBuffer(b);
     s->SetSampleTime((LONGLONG)token * 1000); s->SetSampleDuration(1000);
@@ -252,6 +260,7 @@ extern "C" int vdec_ff_decode(VdecFf* d, const u8* au, u32 size, u32 token, vdec
 extern "C" void vdec_ff_drain(VdecFf* d, vdec_ff_emit_fn emit, void* cb)
 {
     if (!d->streaming) return;
+    mf_ready();
     d->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     d->mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
     receive(d, emit, cb);

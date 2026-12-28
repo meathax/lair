@@ -44,9 +44,9 @@ typedef struct rsx_vertex_remap {
     rsx_vertex_remap_slot* slots;
     u32 slot_capacity;
     u32 generation;
-    /* Direct-indexed table for the common case (see rsx_vertex_remap_build):
-     * generation << 32 | unique index, at vertex_id - the draw's lowest id. */
-    u64* dense;
+    /* Direct-indexed table of biased unique indices. Each draw reserves a
+     * disjoint interval of values ending at dense_generation. */
+    u32* dense;
     u32 dense_capacity;
     u32 dense_generation;
 } rsx_vertex_remap;
@@ -109,6 +109,14 @@ void rsx_vertex_fetch_default(const rsx_dispatch* rsx, u32 attr, float out[4]);
 
 /* Decode all 16 descriptors/defaults once for a draw. */
 void rsx_vertex_fetch_plan_init(
+    rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx,
+    const rsx_vertex_layout_plan* layout,
+    rsx_vertex_guest_ptr_fn guest_ptr, void* guest_user);
+
+/* Decode only the registers used by the layout. Omitted attributes are
+ * zeroed, so callers inspecting them for replay must use the full init.
+ * Inline packing still accounts for all declared attributes. */
+void rsx_vertex_fetch_plan_init_active(
     rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx,
     const rsx_vertex_layout_plan* layout,
     rsx_vertex_guest_ptr_fn guest_ptr, void* guest_user);

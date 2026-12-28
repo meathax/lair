@@ -74,9 +74,9 @@ void func_0054419C(ppu_context* ctx)
     }
     const float rad = 3.14159265f / 180;
     if (!vm_base[cam + 0x90]) {                                                /* the pages' camera for things with depth gives the horizontal angle */
-        const float h = g_rf(cam + 0x94);
+        const float h = g_rf(cam + 0x94), v0 = g_rf(cam + 0x98);
         if (shape_now() > 0) { vm_base[cam + 0x90] = 1; g_wf(cam + 0x98, atanf(tanf(h * rad / 2) / WIDE) * 2 / rad); }
-        func_0054419C_lifted(ctx); vm_base[cam + 0x90] = 0; g_wf(cam + 0x94, h);
+        func_0054419C_lifted(ctx); vm_base[cam + 0x90] = 0; g_wf(cam + 0x94, h); g_wf(cam + 0x98, v0);
         return;
     }
     shape_now();

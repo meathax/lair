@@ -120,7 +120,7 @@ uint32_t lair_text(ppu_context* ctx, uint32_t texts, const char* name, uint32_t 
     AcquireSRWLockShared(&lock); const auto it = known[way].find(entry); const uint32_t have = it == known[way].end() ? 0 : it->second; ReleaseSRWLockShared(&lock);
     if (have && g_r32(have) == g_r32(entry)) return have;
     if (english < 0) {
-        GuestCall c(ctx); c.gpr[1] -= 0x400; const uint32_t probe = lair_guest_new(ctx, 64); if (!probe) return entry;
+        GuestCall c(ctx); const uint32_t probe = (uint32_t)((c.gpr[1] - 0x80) & ~0xFull); c.gpr[1] = probe - 0x400;
         strcpy((char*)vm_base + probe, PROMPT "MoveDown"); extern void func_0068ACE8_lifted(ppu_context*); c.gpr[3] = texts; c.gpr[4] = probe; func_0068ACE8_lifted(&c);
         const uint32_t e = (uint32_t)c.gpr[3]; if (e) english = read(g_r32(e + 4)) == u"MOVE DOWN";
     }

@@ -388,27 +388,36 @@ s32 cellVdecOpen(const CellVdecType* type, const CellVdecResource* res,
     if (!type || !handle)
         return (s32)CELL_VDEC_ERROR_ARG;
 
+    int slot = -1;
+    VDEC_LOCK();
     for (int i = 0; i < MAX_VDEC; i++) {
         if (!s_vdec[i].in_use) {
-            VDEC_LOCK();
             memset(&s_vdec[i], 0, sizeof(VdecSlot));
             s_vdec[i].in_use = 1;
             s_vdec[i].codecType = codec_type;
             s_vdec[i].cbFunc = cb_ea ? vm_read32(cb_ea + 0) : 0;
             s_vdec[i].cbArg  = cb_ea ? vm_read32(cb_ea + 4) : 0;
-            s_vdec[i].ff = vdec_ff_open(codec_type);
-            VDEC_UNLOCK();
-            vm_write32((u32)(uintptr_t)handle, (u32)VDEC_HANDLE_OF(i));
-            printf("[cellVdec] Open -> handle=%u\n", (u32)VDEC_HANDLE_OF(i));
-            if (s_vdec[i].ff) {
-                printf("[cellVdec] decoding with libavcodec\n");
-                vdec_thread_start((u32)i);
-                vdec_idle_thread_start();
-            }
-            return CELL_OK;
+            slot = i;
+            break;
         }
     }
-    return (s32)CELL_VDEC_ERROR_BUSY;
+    VDEC_UNLOCK();
+    if (slot < 0) return (s32)CELL_VDEC_ERROR_BUSY;
+
+    VdecFf* ff = vdec_ff_open(codec_type);
+    VDEC_LOCK();
+    s_vdec[slot].ff = ff;
+    if (ff) {
+#ifdef PS3RECOMP_FFMPEG_RUNTIME
+        printf("[cellVdec] decoding with libavcodec\n");
+#endif
+        vdec_thread_start((u32)slot);
+        vdec_idle_thread_start();
+    }
+    VDEC_UNLOCK();
+    vm_write32((u32)(uintptr_t)handle, (u32)VDEC_HANDLE_OF(slot));
+    printf("[cellVdec] Open -> handle=%u\n", (u32)VDEC_HANDLE_OF(slot));
+    return CELL_OK;
 }
 
 /* The Ex variants take CellVdecTypeEx { s32 codecType; codecSpecificInfo* } and
@@ -808,6 +817,7 @@ s32 cellVdecGetPicture(CellVdecHandle handle, const void* format, void* outBuff)
     u32 type  = vm_read32(fmt_ea + 0);
     u8  alpha = vm_read8(fmt_ea + 8);
     u32 w = v->lastPic.width, h = v->lastPic.height;
+    if (w > 4096) w = 4096;
     u8 row[4096 * 4];
     u32 rowlen;
     switch (type) {

@@ -35,6 +35,7 @@ static const Page k_pages[] = {
 /* Settings that only the enhanced camera or the enhanced controls have. */
 static const char* needs(int id)
 {
+    if (lair_set[S_HDR] && id == S_SHARPNESS) return "Only in SDR.";
     const bool cam = !lair_set[S_CAMERA], ctl = !lair_set[S_CONTROLS];
     if (cam && (id == S_LOOK_SPEED || id == S_LOOK_DIST || id == S_LOOK_BACK || id == S_LOCK_VIEW || id == S_SHAKE || id == S_MOUSE_STEER)) return "Only with the Enhanced flight camera.";
     if (ctl && (id == S_TURN_SPEED || id == S_AUTO_LEVEL || id == S_MOUSE_STEER || id == S_LOCK_MODE || id == S_LOCK_STEER || id == S_SHAKE)) return "Only with the Enhanced flight controls.";
@@ -201,16 +202,18 @@ static void navigate(float dt)
     hx = x; hy = y;
 
     static POINT last; static float shown; POINT p; GetCursorPos(&p); HWND own = GetForegroundWindow(); RECT rc = {};
-    const bool front = lair_host_focused();
+    char cls[32] = "";
+    const bool front = lair_host_focused() && own && GetClassNameA(own, cls, sizeof cls) && !strcmp(cls, "ps3recomp_d3d12_engine");
     n.moved = front && (p.x != last.x || p.y != last.y);
-    if (n.moved) shown = 3; else shown -= dt;
+    if (n.moved) shown = 3; else shown = fmaxf(0.f, shown - dt);
     last = p; if (front) { ScreenToClient(own, &p); GetClientRect(own, &rc); }
     const bool lb = front && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     if (lb) shown = 3;
     n.mouse = front && shown > 0 && PtInRect(&rc, p); n.held = lb && n.mouse; n.click = n.held && !s_lb_was; s_lb_was = lb;
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     if (rc.right > 0 && rc.bottom > 0) { n.mx = (p.x * ds.x / rc.right - OX) / K; n.my = (p.y * ds.y / rc.bottom - OY) / K; }
-    n.wheel = rsx_host_mouse_take_wheel();
+    n.wheel = front ? rsx_host_mouse_take_wheel() : (rsx_host_mouse_take_wheel(), 0);
+    if (n.wheel) shown = 3;
     rsx_host_mouse_hide(!n.mouse);
 }
 static bool over(float x0, float y0, float x1, float y1) { return s_nav.mouse && s_nav.mx >= x0 && s_nav.mx < x1 && s_nav.my >= y0 && s_nav.my < y1; }
@@ -268,6 +271,12 @@ static void pages(float a, float dt)
     if (s_nav.dy) row = (row + s_nav.dy + n) % n;
     if (dragging < 0 && (s_nav.moved || s_nav.click))
         for (int i = 0; i < n; i++) if (over(x0, top + i * step - step * .5f, x1, top + i * step + step * .5f)) row = i;
+    int wheel_dx = 0;
+    if (dragging < 0 && s_nav.wheel) {
+        const float ry = top + row * step;
+        if (pg.rows[row] < ACT_BUTTONS && over(620, ry - step * .5f, x1, ry + step * .5f)) wheel_dx = s_nav.wheel;
+        else if (over(x0, y0, x1, y1)) row = (row - s_nav.wheel % n + n) % n;
+    }
     glow(x0 + 14, x1 - 14, top + row * step, 36, a, dt);
 
     for (int i = 0; i < n; i++) {
@@ -280,10 +289,10 @@ static void pages(float a, float dt)
             continue;
         }
         const SettingDef& d = lair_setting_defs[id]; const std::string v = value_text(id);
-        const bool dead = needs(id) || id == S_HDR_WHITE && !lair_set[S_HDR] || id == S_WINDOW && lair_set[S_DISPLAY] != 0;
+        const bool dead = needs(id) || (id == S_HDR_WHITE && !lair_set[S_HDR]) || (id == S_WINDOW && lair_set[S_DISPLAY] != 0);
         text(210, y, 27, dead && !on ? cream(a * .4f) : c, d.label, 0, true, NULL, sh);
         const float vx0 = 640, vx1 = 1070, mid = (vx0 + vx1) * .5f; const bool number = !d.names;
-        int dx = s_nav.dx;
+        int dx = s_nav.dx + (on ? wheel_dx : 0);
         if (number) {                                                            /* the game's slider: a meter and its emblem */
             const float mx0 = menu::track_start, mx1 = menu::track_end, f = (lair_set[id] - d.lo) / (float)(d.hi - d.lo), px = mx0 + (mx1 - mx0) * f;
             D->AddRectFilled(P(mx0 - 3, y - 7), P(mx1 + 3, y + 7), rgba(0, 0, 0, .55f * a), 7 * K);
@@ -331,6 +340,7 @@ static void buttons(float a, float dt)
     bool clicked = false;
     if (!cap) {
         s_brow = (s_brow + s_nav.dy + B_COUNT) % B_COUNT; s_bcol = (s_bcol + s_nav.dx + 3) % 3;
+        if (s_nav.wheel && over(x0, y0, x1, y1)) s_brow = (s_brow - s_nav.wheel % B_COUNT + B_COUNT) % B_COUNT;
         if (s_nav.moved || s_nav.click)
             for (int i = 0; i < B_COUNT; i++) for (int k = i < B_PAD ? 0 : 1; k < 3; k++)
                 if (over(cx[k] - 74, top + i * step - step * .5f, cx[k] + 74, top + i * step + step * .5f)) {
@@ -417,7 +427,9 @@ static void line_page(float a)
         const bool d = key_down(k), hit = d && !s_key_was[k] && typing; s_key_was[k] = d; if (!hit) continue;
         if (k >= 'A' && k <= 'Z') put((char)(shift ? k : k + 32)); else if (k >= '0' && k <= '9') put((char)k);
         else if (k >= VK_NUMPAD0 && k <= VK_NUMPAD9) put((char)('0' + k - VK_NUMPAD0));
-        else if (k == VK_SPACE) put(' '); else if (k == VK_BACK) cut(); else if (k == VK_RETURN) done = 1; else if (k == VK_ESCAPE) done = -1;
+        else if (k == VK_OEM_MINUS || k == VK_SUBTRACT) put('-'); else if (k == VK_OEM_PERIOD || k == VK_DECIMAL) put('.');
+        else if (k == VK_OEM_COMMA) put(','); else if (k == VK_OEM_7) put('\'');
+        else if (k == VK_SPACE) put(' '); else if (k == VK_BACK || k == VK_DELETE) cut(); else if (k == VK_RETURN) done = 1; else if (k == VK_ESCAPE) done = -1;
     }
     const bool kb = s_pad.kind == HK_KEYBOARD; if (kb) { for (bool& u : s_nav.u) u = false; s_nav.dx = s_nav.dy = 0; }
 
@@ -560,12 +572,15 @@ static void on_frame(const rsx_overlay_frame* f, void*)
     if (dt > .1f) dt = .1f; if (dt < .0005f) dt = .0005f;
     pointer(); lair_settings_follow_screen();
     /* nothing of ours on screen: only look for the keys that open it */
-    if (s_mode == M_CLOSED && !s_ask && !s_osk_on && !bad_file() && !lair_set[S_SHOW_FPS]) { HostPad p; lair_host_pad_peek(&p); if (p.ui_presses[U_TOGGLE] == s_seen[U_TOGGLE]) { memcpy(s_seen, p.ui_presses, sizeof s_seen); return; } }
-    if (f->api != RSX_OVERLAY_D3D12 || !f->width || !f->height || !ready(f)) return;
+    if (s_mode == M_CLOSED && !s_ask && !s_osk_on && !bad_file() && !lair_set[S_SHOW_FPS]) { HostPad p; lair_host_pad_peek(&p); if (p.ui_presses[U_TOGGLE] == s_seen[U_TOGGLE]) { memcpy(s_seen, p.ui_presses, sizeof s_seen); if (f->drew) *f->drew = 0; return; } }
+    if (f->api != RSX_OVERLAY_D3D12 || !f->width || !f->height || !ready(f)) { if (f->drew) *f->drew = 0; return; }
     ImGuiIO& io = ImGui::GetIO(); io.DeltaTime = dt; io.DisplaySize = ImVec2((float)f->width, (float)f->height);
     ImGui_ImplDX12_NewFrame(); ImGui::NewFrame(); step(f, dt); ImGui::Render();
+    ImDrawData* dd = ImGui::GetDrawData();
+    if (!dd || dd->TotalVtxCount <= 0) { if (f->drew) *f->drew = 0; return; }
     ID3D12GraphicsCommandList* list = (ID3D12GraphicsCommandList*)f->list; list->SetDescriptorHeaps(1, &s_heap);
-    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
+    ImGui_ImplDX12_RenderDrawData(dd, list);
+    if (f->drew) *f->drew = 1;
 }
 
 /* Called by the game's own threads: they leave a request here and go on. */

@@ -225,7 +225,7 @@ static const Rule k_rules[] = {
     { "PickUp",                H_LB },
     { "Dash",                  V_DASH },
     { "Turn180",               V_TURN },
-    { "MarsAttack",            V_SHAKE },                 /* "shake the controller": taps of Circle or the left stick thrown from side to side */
+    { "MarsAttack",            V_SHAKE },                 /* shake prompts: Circle or the left stick thrown from side to side */
     { "WaspStingAttack",       V_SHAKE },                 /* the same shake, held by the giant wasp */
     { "DodgeLeft",             V_DODGE_L },
     { "DodgeRight",            V_DODGE_R },
@@ -249,7 +249,7 @@ static const Rule k_rules[] = {
 
 struct Context { uint32_t obj; uint8_t seen[H_BITS]; uint32_t move, stale; uint64_t used, clock, flap, thrown; float side;       /* stale: still held from the pause menu; clock: runs while the list is asked, a frame counts for no more than 100 ms */
                  uint32_t pend; bool waiting; uint64_t pend_at, pend_free, cut;       /* the move asked for: during another one, when, since when it could begin, since when the brake is let go for it */
-                 uint64_t both, l3, aside_at; bool l3_hard; uint32_t aside; };
+                 uint64_t both, l3, aside_at, shake_at; bool l3_hard; uint32_t aside; };
 
 static Context* context(uint32_t obj, const HostPad& h)
 {
@@ -331,7 +331,7 @@ void func_0032F570(ppu_context* ctx)
     c->clock += c->used - before < 100 ? c->used - before : 100; const uint64_t clock = c->clock;
     /* The game asks nothing while its pause menu is up: what was pressed there is not for the dragon, nor what is still held from it. */
     const bool resumed = before && c->used - before > 500;
-    if (resumed) { memcpy(c->seen, h.presses, sizeof c->seen); c->stale = h.held & (H_A | H_B | H_X | H_Y | H_RB | H_L3 | H_LEFT | H_RIGHT | H_UP | H_DOWN); }
+    if (resumed) { memcpy(c->seen, h.presses, sizeof c->seen); c->stale = h.held & (H_A | H_B | H_X | H_Y | H_RB | H_L3 | H_R3 | H_LEFT | H_RIGHT | H_UP | H_DOWN); }
     uint32_t held = h.held, went = 0;
     for (int i = 0; i < H_BITS; i++) if (c->seen[i] != h.presses[i]) { c->seen[i] = h.presses[i]; held |= 1u << i; went |= 1u << i; }
     c->stale &= h.held & ~went; held &= ~c->stale;
@@ -342,10 +342,19 @@ void func_0032F570(ppu_context* ctx)
     /* R1: dash; with the stick held to a side, dodge that way (in flight only). */
     bool ground = false; for (int i = 0; i < hits; i++) if (!strcmp(hit[i].rule->name, "lungeSensor")) ground = true;
     const uint32_t flight = !muted && !ground && lair_set[S_CONTROLS] ? lair_flight_controller() : 0, state = flight ? g_r32(flight + 0x574) : 0;
+    if (flight && (fabsf(h.ly) > fabsf(h.lx) || (c->aside && fabsf(h.lx) > .12f && (h.lx < 0) != (c->aside == V_DODGE_L)))) c->aside = 0;
     if (fabsf(h.lx) > .6f && fabsf(h.ly) <= fabsf(h.lx)) { c->aside = h.lx < 0 ? V_DODGE_L : V_DODGE_R; c->aside_at = c->used; }
     if (went & H_RB) c->move = !ground && c->aside && c->used - c->aside_at <= (flight ? 120u : 0u) ? c->aside : V_DASH;          /* a stick already on its way back still counts */
     if (held & H_RB) held |= c->move;
-    if (went & H_B) held |= V_SHAKE;
+    /* Repeat only the two shake actions. The normal strike, bite, and
+     * timed directional gestures still get exactly the player's input. */
+    if (!(held & H_B) || blocked || !lair_set[S_CONTROLS]) c->shake_at = 0;
+    if (went & H_B) {
+        held |= V_SHAKE;
+        if (!blocked && lair_set[S_CONTROLS]) c->shake_at = clock + 240;
+    } else if (c->shake_at && clock >= c->shake_at) {
+        held |= V_SHAKE; c->shake_at = clock + 150;
+    }
     if (fabsf(h.lx) > .6f || fabsf(h.ly) > .6f) {
         const float side = fabsf(h.lx) > fabsf(h.ly) ? (h.lx < 0 ? -1.0f : 1.0f) : (h.ly < 0 ? -2.0f : 2.0f);
         if (side == -c->side && c->used - c->thrown < 350) held |= V_SHAKE;
@@ -393,6 +402,7 @@ void func_0032F570(ppu_context* ctx)
             const uint32_t m = nodes + child * 0x50; g_w32(m + 0x28, 0); if (g_r32(m) == 3) g_w32(m + 0x2C, 0);
         }
         uint8_t on = r.kind == 1 ? h.lt > .1f && !let_go : (held & r.mask) != 0, edge = 0;
+        if (!original && ground && (held & H_R3) && !strcmp(r.name, "cameraGetBehind")) on = 1;
         if (!muted && r.name[0] == 'L' && !strcmp(r.name, "LockTarget")) on = lair_lock_button(ctx, on, (went & r.mask) != 0);
         if (on && !hit[i].was) { if (blocked) on = 0; else edge = 1; }
         if (r.mask == (H_A | H_RT) && r.name[0] == 'F' && !original) {                 /* one press is one beat of the wings: held, they go on beating */
@@ -417,30 +427,48 @@ void func_00355C70(ppu_context* ctx)
     { const float up = lair_set[S_INVERT_FLY] ? -g_rf(in + 0x2C8) : g_rf(in + 0x2C8); lair_stick = { fabsf(g_rf(in + 0x2D4)) > .02f, fabsf(up) > .02f, up < 0 ? -up : 0 }; }
     /* The game's own levelling out (beyond these angles of climb and dive, abruptly) is left to flight.cpp. */
     static uint32_t who; static float lo, hi; const float l = g_rf(ctl + 0x52C), u = g_rf(ctl + 0x530);
-    if (who != ctl || l != -90 || u != 90) { who = ctl; lo = l; hi = u; }
+    const bool changed = who != ctl;
+    if (changed || l != -90 || u != 90) { who = ctl; lo = l; hi = u; }
     const bool own = lair_set[S_CONTROLS] != 0; g_wf(ctl + 0x52C, own ? -90 : lo); g_wf(ctl + 0x530, own ? 90 : hi);
     /* How long the lock button has been down: let go within .4 s the game would keep the lock on. Here it ends with the button. */
     if (own) g_wf(ctl + 0x590, 1);
     float turn = g_rf(in + 0x2D4), pitch = g_rf(in + 0x2C8); if (lair_set[S_INVERT_FLY]) pitch = -pitch;
     static float ease, ease_v, climb, climb_v; const uint32_t state = g_r32(ctl + 0x574), grip = g_r32(ctl + 0xCCC);
     const bool fly = own && (state == 0 || state == 3 || state == 6 || state == 7) && (grip == 0 || grip == 6);
-    if (!fly) { ease = turn; climb = pitch; ease_v = climb_v = 0; }
-    else {
+    /* A stick held through a grapple or a change of controller shouldn't
+     * send the dragon turning after it's already been released. */
+    if (!fly || changed) ease = climb = ease_v = climb_v = 0;
+    if (fly) {
         auto smooth = [](float x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
         /* A thumb never pushes exactly sideways: what a firm push has of the other axis by accident does not count. */
         HostPad h; lair_host_pad_peek(&h); const float m = sqrtf(turn * turn + pitch * pitch);
+        if (h.kind != HK_KEYBOARD) {
+            /* The stick curve is already applied. Bring up the middle of
+             * the travel for aiming without changing the dead zone, angle
+             * or full speed. Leave a player-selected linear stick linear. */
+            const float gain = 1 + .32f * (lair_set[S_CURVE] / 100.f) * fmaxf(0, 1 - m);
+            turn *= gain; pitch *= gain;
+        }
         if (h.kind != HK_KEYBOARD && m > .3f) {
-            const float w = m < .7f ? (m - .3f) / .4f : 1, a = fabsf(turn) / m, b = fabsf(pitch) / m;
+            const float w = m < .7f ? (m - .3f) / .4f : 1, length = hypotf(turn, pitch), a = fabsf(turn) / length, b = fabsf(pitch) / length;
             turn *= 1 - w * (1 - smooth((a - .05f) / .09f)); pitch *= 1 - w * (1 - smooth((b - TUNE("cross", .08f)) / .14f));
         }
         const bool use_t = fabsf(turn) > .02f, use_p = fabsf(pitch) > .02f; float dive = pitch < 0 ? -pitch : 0;
         /* The push eases in, and a turn eases out while the wings come level: the longer the more the dragon is banked. */
         auto follow = [dt](float& v, float& speed, float goal, float time) {
             const float w = 2 / time, d = v - goal, q = (speed + w * d) * dt, e = expf(-w * dt); speed = (speed - w * q) * e; v = goal + (d + q) * e; };
-        const float bank = fabsf(g_rf(ctl + 0x98)) / .873f; const bool more = fabsf(turn) >= fabsf(ease) || turn * ease < 0;
-        follow(ease, ease_v, turn, more ? TUNE("easein", .10f) : TUNE("easeout", .05f) + TUNE("easebank", .05f) * (bank < 1 ? bank : 1));
+        /* Cut the old spring's momentum when the thumb changes direction.
+         * A deliberate reversal should cross centre sooner than a new turn. */
+        const float bank = fminf(fabsf(g_rf(ctl + 0x98)) / .873f, 1);
+        if ((turn - ease) * ease_v < 0) ease_v = 0;
+        if ((pitch - climb) * climb_v < 0) climb_v = 0;
+        const float response = turn * ease < 0 ? TUNE("reverse", .043f) :
+            fabsf(turn) >= fabsf(ease) ? TUNE("easein", .078f) : TUNE("easeout", .04f) + TUNE("easebank", .025f) * bank;
+        const float fine = h.kind == HK_KEYBOARD ? 1 : .6f + .4f * smooth(m / .6f);
+        follow(ease, ease_v, turn, response * (fabsf(turn) > fabsf(ease) ? fine : 1));
         if (turn == 0 && fabsf(ease) < .004f) ease = ease_v = 0;                       /* exactly 0: the game then stops the turn at once */
-        if (fabsf(pitch) >= fabsf(climb) || pitch * climb < 0) follow(climb, climb_v, pitch, TUNE("easepitch", .06f)); else { climb = pitch; climb_v = 0; }
+        follow(climb, climb_v, pitch, pitch * climb < 0 ? .035f : fabsf(pitch) >= fabsf(climb) ? TUNE("easepitch", .055f) * fine : .025f);
+        if (pitch == 0 && fabsf(climb) < .004f) climb = climb_v = 0;
         turn = ease; pitch = climb;
         const bool helped = lair_camera_steer(&turn, &pitch);                      /* the mouse or the lock-on steers */
         if (helped && lair_camera_steers()) dive = pitch < 0 ? -pitch : 0;

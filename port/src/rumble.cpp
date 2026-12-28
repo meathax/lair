@@ -18,12 +18,13 @@ void func_002DBC14_lifted(ppu_context* ctx);       /* (object, a hit): 5, 6 or 7
 
 static bool pulse(int effect, float by)
 {
-    static ULONGLONG at, until; static int runs; const ULONGLONG t = GetTickCount64();
-    static ULONGLONG asked; const bool goes_on = effect == runs && t - asked < 150; asked = t;        /* asked for in every frame: one pulse */
+    static ULONGLONG at, until; static int runs = -1; const ULONGLONG t = GetTickCount64();
+    static ULONGLONG asked; const bool goes_on = effect == runs && t - asked < 150;        /* asked for in every frame: one pulse */
+    if (effect == runs) asked = t;
     if (goes_on || (t < until && (effect < runs || (effect == runs && t < at + (until - at) / 2)))) return false;
     const int ms = (int)g_rf(0x101330C0 + 4 * effect); const float strong = g_rf(0x10133018 + 4 * effect) * by, fast = g_rf(0x10133088 + 4 * effect);
     if (ms <= 0 || ms > 5000) return false;
-    at = t; until = t + ms; runs = effect;
+    at = t; until = t + ms; runs = effect; asked = t;
     if (effect == 2) lair_host_rumble_pulse(0, strong * .5f, ms);                      /* fire is ready again: a light tap */
     else lair_host_rumble_pulse(strong * .85f, strong * fast * .7f, ms);
 #ifdef LAIR_DEV
@@ -72,7 +73,10 @@ void lair_flight_hurt(uint32_t c)
 {
     static const uint32_t HEALTH = 0x029D8625, FURY = 0x73CBD55A;
     static uint32_t who, health, fury; static float had, sum; static bool full;
-    if (who != c) { const uint32_t p = g_r32(c + 0x10); who = c; health = part(p, HEALTH); fury = part(p, FURY); had = sum = 0; full = true; }
+    if (who != c || !health || g_r32(health + 0x10) != HEALTH || (fury && g_r32(fury + 0x10) != FURY)) {
+        const uint32_t p = g_r32(c + 0x10); who = c; health = part(p, HEALTH); fury = part(p, FURY);
+        had = health ? g_rf(health + 0x24) + g_rf(health + 0x28) : 0; sum = 0; full = true;
+    }
     if (health && g_r32(health + 0x10) == HEALTH) {
         const float now = g_rf(health + 0x24) + g_rf(health + 0x28), lost = had - now, dt = g_rf(c + 0x130); had = now;
         sum *= dt > 0 && dt < .33f ? 1 - dt * 3 : dt > 0 ? 0 : 1;

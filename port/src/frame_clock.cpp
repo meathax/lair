@@ -21,11 +21,48 @@ static void present(void) { rsx_d3d12_backend_present(); InterlockedIncrement(&s
 static HANDLE s_waits[2];        /* new commands, the timer */
 static bool s_open;              /* the window is there */
 
+/* LAIR_FRAME_TRACE_MS: account for the time between engine presents on the reader.
+ * A flip in the FIFO presents inside the drain. The messages phase also includes time
+ * between turns, including Windows' modal loop. Only the reader touches the totals. */
+enum Phase { Messages, Idle, Ticks, Fifo, Present, PhaseCount };
+#ifdef LAIR_DEV
+extern "C" { extern uint32_t g_rsx_engine_frame; uint32_t cellGcm_user_queue_depth(void); }
+static double s_trace_ms;
+static void phase(Phase p, LONGLONG stamp = 0)
+{
+    if (!s_trace_ms) return;
+    static struct { LONGLONG at, start, sum[PhaseCount], peak[PhaseCount]; unsigned frame, turns; } r;
+    LARGE_INTEGER q;
+    if (!stamp) { QueryPerformanceCounter(&q); stamp = q.QuadPart; }
+    if (!r.at) { r.at = r.start = stamp; r.frame = g_rsx_engine_frame; }
+    const LONGLONG elapsed = stamp - r.at;
+    r.at = stamp; r.sum[p] += elapsed;
+    if (elapsed > r.peak[p]) r.peak[p] = elapsed;
+    if (p == Messages) r.turns++;
+    if (r.frame == g_rsx_engine_frame) return;
+    LARGE_INTEGER freq; QueryPerformanceFrequency(&freq);
+    const double ms = 1000.0 / (double)freq.QuadPart, total = (stamp - r.start) * ms;
+    if (total >= s_trace_ms) {
+        fprintf(stderr, "[frame-clock] frame %u %.2f ms at %.6f QPC, %u turns, total/max ms "
+                "idle %.2f/%.2f ticks %.2f/%.2f fifo %.2f/%.2f present %.2f/%.2f messages %.2f/%.2f, user queue %u\n",
+                r.frame, total, stamp / (double)freq.QuadPart, r.turns,
+                r.sum[Idle]*ms, r.peak[Idle]*ms, r.sum[Ticks]*ms, r.peak[Ticks]*ms,
+                r.sum[Fifo]*ms, r.peak[Fifo]*ms, r.sum[Present]*ms, r.peak[Present]*ms,
+                r.sum[Messages]*ms, r.peak[Messages]*ms, cellGcm_user_queue_depth());
+        QueryPerformanceCounter(&q); stamp = q.QuadPart;  /* exclude the diagnostic write */
+    }
+    r = {}; r.at = r.start = stamp; r.frame = g_rsx_engine_frame;
+}
+#else
+static inline void phase(Phase, LONGLONG = 0) {}
+#endif
+
 /* One turn: wait for new commands or the next vblank, raise the vblanks that are due, draw and present. */
 static void turn(bool wait)
 {
     static LARGE_INTEGER f; static double next; static unsigned last_flip;
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    phase(Messages, q.QuadPart);
     if (!f.QuadPart) { QueryPerformanceFrequency(&f); next = (double)q.QuadPart; }
     double wait_us = wait ? (next - (double)q.QuadPart) * 1e6 / (double)f.QuadPart : 0;
     if (wait_us > 1000) wait_us = 1000;                       /* at most 1 ms: a label the CPU writes outside the vblank, flip and user handlers has no event */
@@ -35,6 +72,7 @@ static void turn(bool wait)
         WaitForMultipleObjects(2, s_waits, FALSE, 10);
     }
     QueryPerformanceCounter(&q);
+    phase(Idle, q.QuadPart);
     const double period = (double)f.QuadPart / VBLANK_HZ;
     int fired = 0;
     for (; (double)q.QuadPart >= next && fired < 240; fired++, next += period) {
@@ -43,11 +81,13 @@ static void turn(bool wait)
     }
     if (fired >= 240) next = (double)q.QuadPart;              /* the PC was asleep or in a debugger: start again from now */
     if (!s_open) return;
-    if (cellGcm_take_flip_pending()) { present(); last_flip = cellGcm_flip_request_count(); }
+    phase(Ticks);
+    if (cellGcm_take_flip_pending()) { present(); last_flip = cellGcm_flip_request_count(); phase(Present); }
     cellGcm_rsx_process_fifo();
+    phase(Fifo);
     const unsigned fc = cellGcm_flip_request_count();
-    if (fc != last_flip) { present(); last_flip = fc; }
-    else if (!fc) rsx_d3d12_backend_present();                /* before the first frame: keep the window alive */
+    if (fc != last_flip) { present(); last_flip = fc; phase(Present); }
+    else if (!fc) { rsx_d3d12_backend_present(); phase(Present); }    /* before the first frame: keep the window alive */
 }
 
 /* While the window is moved or sized with the mouse, Windows keeps this thread in a loop of its own, which calls this:
@@ -72,6 +112,9 @@ static DWORD WINAPI clock_thread(LPVOID)
 {
     SetThreadDescription(GetCurrentThread(), L"RSX reader");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef LAIR_DEV
+    if (const char* e = getenv("LAIR_FRAME_TRACE_MS")) { const double ms = atof(e); if (ms > 0) s_trace_ms = ms; }
+#endif
     /* Only the draw engine can draw this game; a developer may ask for another renderer. */
     const bool other = getenv("RSX_BACKEND") || getenv("PS3RECOMP_RSX_ENGINE");
     s_open = rsx_d3d12_backend_init(1280, 720, getenv("PS3_TITLE")) == 0 && (other || rsx_d3d12_engine_active());

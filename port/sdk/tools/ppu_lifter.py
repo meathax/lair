@@ -402,6 +402,18 @@ SOURCE_PREAMBLE = """\
 #include <math.h>
 #include "ps3_fma.h"   /* correctly rounded fma without hardware FMA (runtime/ppu/ps3_fma.h) */
 
+/* A cache hint can point outside the mapping, e.g. just past the last
+ * object. Form the host address as an integer and never access guest data. */
+static inline void ppu_dcbtst(const uint8_t* base, uint64_t ea)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch((const void*)((uintptr_t)base + (uint32_t)ea), 1, 3);
+#else
+    (void)base;
+    (void)ea;
+#endif
+}
+
 /* A branch the float helpers take only for a NaN result. MSVC's cl (which
  * builds the conformance driver) has no __builtin_expect. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -3613,7 +3625,11 @@ class PPULifter:
             return (f"{{ uint64_t ea = ({_xea(ra,rb)}) & ~0x7FULL; "
                     f"memset(vm_base + (uint32_t)ea, 0, 128); }}")
 
-        if mn in ("dcbt", "dcbtst", "dcbf", "dcbst", "dcba", "icbi"):
+        if mn == "dcbtst":
+            ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1])
+            return f"ppu_dcbtst(vm_base, {_xea(ra, rb)});"
+
+        if mn in ("dcbt", "dcbf", "dcbst", "dcba", "icbi"):
             return f"/* {mn}: cache hint, no-op */;"
 
         # The barriers are not hints. They are the ordering the guest asked

@@ -324,10 +324,17 @@ bool import_ready(const fs::path& data)
     return disc_ready(data / L"disc") && slurp(data / L"EBOOT.elf", &elf, ELF_SIZE) && right_elf(elf);
 }
 
-/* One thread reads and opens, this one writes. */
-static bool copy_out(const Image& im, const ImportFile& f, const fs::path& to, ImportProgress* p, std::string* why)
+/* One thread reads and opens, this one writes. Buffers live only for the import
+ * so 32 MB does not stay allocated once the game starts. */
+struct CopyPool {
+    enum { N = 4, PIECE = 8 << 20 };
+    struct Buf { std::vector<uint8_t> d; size_t n = 0; };
+    Buf buf[N];
+    CopyPool() { for (auto& b : buf) b.d.resize(PIECE); }
+};
+static bool copy_out(const Image& im, const ImportFile& f, const fs::path& to, CopyPool& pool, ImportProgress* p, std::string* why)
 {
-    enum { N = 4, PIECE = 8 << 20 }; struct Buf { std::vector<uint8_t> d; size_t n = 0; }; static Buf buf[N]; for (auto& b : buf) b.d.resize(PIECE);
+    enum { N = CopyPool::N, PIECE = CopyPool::PIECE }; auto& buf = pool.buf;
     File out(to, true); if (!out) { *why = "Could not write to the folder of the game."; return false; }
     out.reserve(f.size);
     std::mutex m; std::condition_variable cv; int full = 0; bool end = false, bad = false, stop = false;
@@ -335,7 +342,7 @@ static bool copy_out(const Image& im, const ImportFile& f, const fs::path& to, I
         int w = 0;
         for (const auto& e : f.at) for (uint64_t o = 0; o < e.second; o += PIECE) {
             { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return full < N || stop; }); if (stop) return; }
-            Buf& b = buf[w]; b.n = (size_t)std::min<uint64_t>(PIECE, e.second - o); const bool ok = im.read(e.first + o, b.d.data(), b.n);
+            CopyPool::Buf& b = buf[w]; b.n = (size_t)std::min<uint64_t>(PIECE, e.second - o); const bool ok = im.read(e.first + o, b.d.data(), b.n);
             std::lock_guard<std::mutex> l(m); if (!ok) { bad = end = true; cv.notify_all(); return; }
             full++; w = (w + 1) % N; cv.notify_all();
         }
@@ -416,10 +423,11 @@ bool import_files(const fs::path& data, const ImportDisc& d, ImportProgress* p, 
             if (!left.empty()) *why += " Left from an earlier try, delete it to free space: " + left + ".";
             filling.reset(); fs::remove_all(part, ec); return false; }
     }
-    bool ok = true; std::unique_ptr<Image> im; if (d.image) { im = std::make_unique<Image>(d); if (!im->ok) { *why = "The image could not be opened."; ok = false; } }
+    bool ok = true; std::unique_ptr<Image> im; std::unique_ptr<CopyPool> pool;
+    if (d.image) { im = std::make_unique<Image>(d); if (!im->ok) { *why = "The image could not be opened."; ok = false; } else pool = std::make_unique<CopyPool>(); }
     for (size_t i = 0; ok && i < d.files.size(); i++) {
         const ImportFile& f = d.files[i]; const fs::path to = part / f.path; fs::create_directories(to.parent_path(), ec); const uint64_t before = p->done;
-        if (im) ok = copy_out(*im, f, to, p, why);
+        if (im) ok = copy_out(*im, f, to, *pool, p, why);
         else if (!links || !CreateHardLinkW(to.c_str(), f.from.c_str(), NULL)) {
             std::pair<ImportProgress*, uint64_t> c{ p, before };
             if (!CopyFileExW(f.from.c_str(), to.c_str(), on_copy, &c, NULL, 0)) { const DWORD e = GetLastError(); ok = false; *why = p->cancel ? "" : e == ERROR_DISK_FULL ? "The drive is full." : "A file could not be copied: " + f.from.filename().string(); }

@@ -386,6 +386,44 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
           hist_m[hist_n % 12] = method; hist_a[hist_n % 12] = arg; hist_n++;
       } }
     rsx->regs[idx] = arg;
+    /* The draw delimiters and batches are the hottest individual
+     * methods. None falls in an attribute or transform upload range. */
+    switch (method) {
+    case M_VERTEX_BEGIN_END:
+        if (arg) {
+            rsx->in_begin_end = 1;
+            rsx->current_primitive = arg;
+            rsx->inline_len = 0;
+            if (rsx->sink.begin)
+                rsx->sink.begin(rsx->sink.user, rsx, arg);
+        } else {
+            rsx->in_begin_end = 0;
+            /* Hand an inline stream over BEFORE end: the sink reads end as
+             * "draw what you have", so a batch delivered after it would be
+             * drawn one primitive late, or not at all. */
+            if (rsx->inline_len && rsx->sink.inline_array)
+                rsx->sink.inline_array(rsx->sink.user, rsx,
+                                       rsx->inline_data, rsx->inline_len);
+            rsx->inline_len = 0;
+            if (rsx->sink.end)
+                rsx->sink.end(rsx->sink.user, rsx);
+        }
+        return;
+
+    case M_VB_VERTEX_BATCH:
+        if (rsx->sink.draw_arrays)
+            rsx->sink.draw_arrays(rsx->sink.user, rsx,
+                                  arg & 0xFFFFFF, (arg >> 24) + 1);
+        return;
+
+    case M_VB_INDEX_BATCH:
+        if (rsx->sink.draw_index_array)
+            rsx->sink.draw_index_array(rsx->sink.user, rsx,
+                                       arg & 0xFFFFFF, (arg >> 24) + 1);
+        return;
+
+    default: break;
+    }
     if ((method >= 0x1500 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) ||
         (method >= 0x0A80 && method < 0x0B00))
         vtx_const_fold(rsx, method, arg);
@@ -442,27 +480,6 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
             rsx->sink.clear(rsx->sink.user, rsx, arg);
         break;
 
-    case M_VERTEX_BEGIN_END:
-        if (arg) {
-            rsx->in_begin_end = 1;
-            rsx->current_primitive = arg;
-            rsx->inline_len = 0;
-            if (rsx->sink.begin)
-                rsx->sink.begin(rsx->sink.user, rsx, arg);
-        } else {
-            rsx->in_begin_end = 0;
-            /* Hand an inline stream over BEFORE end: the sink reads end as
-             * "draw what you have", so a batch delivered after it would be
-             * drawn one primitive late, or not at all. */
-            if (rsx->inline_len && rsx->sink.inline_array)
-                rsx->sink.inline_array(rsx->sink.user, rsx,
-                                       rsx->inline_data, rsx->inline_len);
-            rsx->inline_len = 0;
-            if (rsx->sink.end)
-                rsx->sink.end(rsx->sink.user, rsx);
-        }
-        break;
-
     /* INLINE_ARRAY: the vertex stream travels IN the pushbuffer rather than
      * being fetched from a vertex array, so there is no (first, count) --
      * every word between BEGIN_END(prim) and BEGIN_END(0) is vertex data.
@@ -489,18 +506,6 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
             rsx->inline_len = 0;
             rsx->inline_dropped++;
         }
-        break;
-
-    case M_VB_VERTEX_BATCH:
-        if (rsx->sink.draw_arrays)
-            rsx->sink.draw_arrays(rsx->sink.user, rsx,
-                                  arg & 0xFFFFFF, (arg >> 24) + 1);
-        break;
-
-    case M_VB_INDEX_BATCH:
-        if (rsx->sink.draw_index_array)
-            rsx->sink.draw_index_array(rsx->sink.user, rsx,
-                                       arg & 0xFFFFFF, (arg >> 24) + 1);
         break;
 
     case M_GCM_FLIP_HEAD_0:

@@ -50,6 +50,7 @@ void rsx_host_window_on_close(int (*ask)(void));
 /* For the engines' window code. hwnd is an HWND; a nonzero return means the
  * message was dealt with and *result is what the window procedure returns. */
 void rsx_host_mouse_attach(void* hwnd);
+void rsx_host_mouse_detach(void);
 int rsx_host_mouse_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* result);
 
 #ifdef __cplusplus

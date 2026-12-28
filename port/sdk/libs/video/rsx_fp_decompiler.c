@@ -10,6 +10,9 @@
  */
 
 #include <stdlib.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "rsx_fp_decompiler.h"
 #include <stdio.h>
 #include <string.h>
@@ -272,7 +275,10 @@ static u32 s_fpk_n;
  * that differ, so it never reads a 64-byte line the program does not reach: a
  * line is read only when everything before it was the same, and then the
  * program goes on into it. */
-static int fp_known_same(const rsx_fp_program* p, const u8* uc)
+#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((always_inline))
+#endif
+static inline int fp_known_same(const rsx_fp_program* p, const u8* uc)
 {
     const u64* want = p->want;
     const u64* mask = p->mask;
@@ -295,7 +301,7 @@ static int fp_known_same(const rsx_fp_program* p, const u8* uc)
 }
 
 /* p's constants out of `uc`: rsx_fp_read_word's byte order (the bytes of each
- * half word swapped) and rsx_fp_sanitize_constant_word, four words at a time. */
+ * half word swapped) and rsx_fp_sanitize_constant_word. */
 static void fp_known_constants(const rsx_fp_program* p, const u8* uc, rsx_fp_constant_block* out)
 {
     static const float kLargest = 3.0e38f;
@@ -303,8 +309,37 @@ static void fp_known_constants(const rsx_fp_program* p, const u8* uc, rsx_fp_con
     memcpy(&largest, &kLargest, 4);
     const u32 n = p->count;
     out->count = n;
-    for (u32 i = 0; i < n; i++) {
-        const u8* s = uc + (size_t)p->const_at[i] * 16u;
+    const u16* at = p->const_at;
+    u32 i = 0;
+#if defined(__AVX2__)
+    /* Gather only the recorded slots, two per vector. Test eight slots
+     * together and sanitize exceptional batches from the copy, without
+     * rereading guest memory or changing the exception count. */
+    const __m256i swap = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14));
+    const __m256i magnitude = _mm256_set1_epi32(0x7fffffff);
+    const __m256i limit = _mm256_set1_epi32((int)largest);
+    for (; i + 8u <= n; i += 8u) {
+        __m256i bad = _mm256_setzero_si256();
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
+        for (u32 j = 0; j < 8u; j += 2) {
+            __m128i a, b;
+            memcpy(&a, uc + (size_t)at[i + j] * 16u, 16);
+            memcpy(&b, uc + (size_t)at[i + j + 1u] * 16u, 16);
+            const __m256i w = _mm256_shuffle_epi8(_mm256_set_m128i(b, a), swap);
+            bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(_mm256_and_si256(w, magnitude), limit));
+            memcpy(out->values + i + j, &w, sizeof w);
+        }
+        if (!_mm256_testz_si256(bad, bad))
+            for (u32 j = 0; j < 8u; j++)
+                for (u32 lane = 0; lane < 4; lane++)
+                    out->values[i + j][lane] = rsx_fp_sanitize_constant_word(out->values[i + j][lane]);
+    }
+#endif
+    for (; i < n; i++) {
+        const u8* s = uc + (size_t)at[i] * 16u;
         u32 w[4], bad = 0;
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         for (u32 k = 0; k < 4; k++) w[k] = rsx_fp_read_word(s + k * 4u);
@@ -321,8 +356,9 @@ static void fp_known_constants(const rsx_fp_program* p, const u8* uc, rsx_fp_con
 
 /* Where a program that begins as this one does is looked for: its first two
  * instructions (the first 48 bytes at most, so never past its first line). */
-static u32 fp_known_start(const u8* uc)
+static u32 fp_known_start(const u8* uc, u32 max_bytes)
 {
+    if (max_bytes < 16u) return 0;
     u64 lo, hi;
     memcpy(&lo, uc, 8); memcpy(&hi, uc + 8, 8);
     u64 h = fp_scan_mix(lo ^ 0xe7037ed1a0b428dbull, hi ^ 0x8ebc6af09c88c6e3ull);
@@ -332,8 +368,10 @@ static u32 fp_known_start(const u8* uc)
         if (fp_instruction_has_constant(rsx_fp_read_word(uc + 4), rsx_fp_read_word(uc + 8),
                                         rsx_fp_read_word(uc + 12)))
             at += 16;
-        memcpy(&lo, at, 8); memcpy(&hi, at + 8, 8);
-        h = fp_scan_mix(lo ^ h ^ 0xe7037ed1a0b428dbull, hi ^ 0x8ebc6af09c88c6e3ull);
+        if ((u32)(at - uc) + 16u <= max_bytes) {
+            memcpy(&lo, at, 8); memcpy(&hi, at + 8, 8);
+            h = fp_scan_mix(lo ^ h ^ 0xe7037ed1a0b428dbull, hi ^ 0x8ebc6af09c88c6e3ull);
+        }
     }
     return (u32)(h ^ (h >> 32)) & (FP_KNOWN_STARTS - 1u);
 }
@@ -389,7 +427,7 @@ const rsx_fp_program* rsx_fp_program_known(const u8* ucode, u32 max_bytes, u64 w
         p = s_fpk_place[wi].p;
         if (p->size <= max_bytes && fp_known_same(p, ucode)) goto found_last;
     }
-    const rsx_fp_program** way = s_fpk_start[fp_known_start(ucode)];
+    const rsx_fp_program** way = s_fpk_start[fp_known_start(ucode, max_bytes)];
     for (u32 i = 0; i < FP_KNOWN_WAYS && way[i]; i++) {
         p = way[i];
         if (p == s_fpk_last || p->size > max_bytes || !fp_known_same(p, ucode)) continue;

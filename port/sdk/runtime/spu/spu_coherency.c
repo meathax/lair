@@ -36,11 +36,21 @@ extern "C" {
 #if defined(_MSC_VER)
 #include <intrin.h>
 #include <windows.h>   /* SwitchToThread */
-static volatile long g_lockline = 0;
-/* Test-and-test-and-set: spin on a plain read (no cache-line ping-pong) with a
- * pause, and yield after a long wait. The bare exchange loop let GH3's four
- * idle job-policy pollers saturate the line and delay every other SPU atomic
- * -- FMOD's mixer task among them, 25-40 ms at a time. */
+/* Give the lock its own cache line. Pollers should never have to fetch a
+ * line made dirty by a nearby counter or reservation flag. Only the owner
+ * writes zero, so unlock needs a release store, not a second exchange.
+ * The separate seq_cst fences for unlocked GETLLAR are still required. */
+static __declspec(align(64)) struct {
+    long held;
+    char padding[64 - sizeof(long)];
+} g_lockline;
+
+static inline int spu_lockline_try(void)
+{
+    return !__atomic_load_n(&g_lockline.held, __ATOMIC_RELAXED) &&
+           !__atomic_exchange_n(&g_lockline.held, 1, __ATOMIC_ACQUIRE);
+}
+
 /* After ~1 ms of spinning (six rounds of 4096 pauses) the waiter sleeps instead.
  * SwitchToThread only hands the core to a thread queued on this same processor,
  * and Sleep(0) only to one of equal or higher priority -- neither reaches a
@@ -48,22 +58,36 @@ static volatile long g_lockline = 0;
  * above the holder's priority could keep it off the CPU for tens of milliseconds.
  * A normal wait is far under a microsecond and never gets here.
  * SPU_LOCKLINE_SLEEP=0 keeps the plain spin. */
-void spu_lockline_lock(void)
+static __declspec(noinline) void spu_lockline_wait(void)
 {
     static int s_sleep = -1;
-    unsigned spins = 0, rounds = 0;
-    while (_InterlockedExchange(&g_lockline, 1)) {
-        if (s_sleep < 0) { const char* e = getenv("SPU_LOCKLINE_SLEEP"); s_sleep = !(e && e[0] == '0'); }
-        do {
-            _mm_pause();
-            if (++spins >= 4096) {
-                spins = 0;
-                if (rounds++ < 6 || !s_sleep) SwitchToThread(); else Sleep(1);
+    unsigned spins = 0, rounds = 0, backoff = 1;
+    do {
+        /* Check quickly at first, then give the owner a chance to finish
+         * a burst without every waiter competing for every store. */
+        for (unsigned i = 0; i < backoff; ++i) _mm_pause();
+        spins += backoff;
+        if (backoff < 32) backoff *= 2;
+        if (spins >= 4096) {
+            spins = 0;
+            int sleep = __atomic_load_n(&s_sleep, __ATOMIC_RELAXED);
+            if (sleep < 0) {
+                const char* e = getenv("SPU_LOCKLINE_SLEEP");
+                sleep = !(e && e[0] == '0');
+                __atomic_store_n(&s_sleep, sleep, __ATOMIC_RELAXED);
             }
-        } while (g_lockline);
-    }
+            if (rounds++ < 6 || !sleep) SwitchToThread(); else Sleep(1);
+        }
+    } while (!spu_lockline_try());
 }
-void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+void spu_lockline_lock(void)
+{
+    if (!spu_lockline_try()) spu_lockline_wait();
+}
+void spu_lockline_unlock(void)
+{
+    __atomic_store_n(&g_lockline.held, 0, __ATOMIC_RELEASE);
+}
 #elif defined(_WIN32)
 /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
 #include <stdatomic.h>

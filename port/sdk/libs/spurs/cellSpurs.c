@@ -513,6 +513,9 @@ static struct SpursInst {
     u32 ea, nspus;
     char prefix[16];
     int kernel_live, stopping, starting;
+#ifdef _WIN32
+    int direct_ready;
+#endif
     int kick;   /* an SPU committed the request line since the coordinator last looked */
     SRWLOCK lock;
     CONDITION_VARIABLE wake;
@@ -568,9 +571,8 @@ volatile long g_spurs_api_kicks = 0;   /* calls that kicked (or would have), for
 static void spurs_api_kick(struct SpursInst* si)
 {
     __atomic_fetch_add(&g_spurs_api_kicks, 1, __ATOMIC_RELAXED);
-    if (!g_spurs_api_kick) return;
-    __atomic_store_n(&si->kick, 1, __ATOMIC_RELEASE);
-    WakeAllConditionVariable(&si->wake);
+    /* spurs_api_unlock wakes the coordinator under the same lock. */
+    if (g_spurs_api_kick) __atomic_store_n(&si->kick, 1, __ATOMIC_RELEASE);
 }
 /* PS3RECOMP_SPURS_STORE_WAKE=1 (default off; read before an instance's
  * threads start). A PPU raises a ready count, signal or workload flag with a
@@ -2357,13 +2359,17 @@ static void spurs_wake_all(struct SpursInst* si)
 static int spurs_pick(struct SpursInst* si, u32 sn, int poll)
 {
     struct SpursPmSlot* slot = &si->slots[sn];
-    const u32 ea = si->ea, nwid = si->is2 ? SPURS_MAX_WID : 16u;
-    const u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
+    const u32 ea = si->ea;
+    u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED) & (si->is2 ? ~0u : 0xFFFF0000u);
     const u32 cur = poll ? slot->wid : slot->last - 1u;
     int best = -1; u32 best_weight = 0;
     if (slot->promised) { si->pending[slot->promised - 1]--; slot->promised = 0; }
-    for (u32 wid = 0; wid < nwid; wid++) {
-        if (!(enabled & (0x80000000u >> wid)) || vm_read8(ea + wkl_state_off(wid)) != 2 ||
+    /* WID 0 is the top bit. Visit enabled IDs in ascending order, so
+     * equal weights still go to the lowest ID. */
+    while (enabled) {
+        const u32 wid = (u32)__builtin_clz(enabled);
+        enabled &= ~(0x80000000u >> wid);
+        if (vm_read8(ea + wkl_state_off(wid)) != 2 ||
             !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea)
             continue;
         const u32 prio = vm_read8(ea + wkl_info_off(wid) + 0x18 + sn) & 0xFu;
@@ -2418,6 +2424,22 @@ static int spurs_dispatch(struct SpursInst* si, u32 sn)
     return 1;
 }
 
+/* Both the coordinator and a PPU ready-count store hold si->lock then
+ * the workload registry lock. Visit idle SPUs in the same order either
+ * way, picking from all eligible workloads. Only workers run guest code. */
+static int spurs_dispatch_idle(struct SpursInst* si)
+{
+    int dispatched = 0;
+    for (u32 sn = 0; sn < si->nspus; sn++) {
+        struct SpursPmSlot* slot = &si->slots[sn];
+        if (slot->busy || !spurs_dispatch(si, sn)) continue;
+        if (s_spurs_worker_wake > 0) WakeConditionVariable(&slot->wake);
+        else                         WakeAllConditionVariable(&si->wake);
+        dispatched = 1;
+    }
+    return dispatched;
+}
+
 /* cellSpursModulePoll from the module running on SPU spu_num: the workload the
  * kernel would have there now. The module goes on when that is its own, and
  * finishes and exits otherwise (0x20: the system service, i.e. nothing asks). */
@@ -2439,6 +2461,25 @@ uint32_t spurs_module_poll(uint32_t spurs_ea, uint32_t spu_num, uint32_t wid)
     return to >= 0 ? (uint32_t)to : 0x20u;
 }
 
+#ifdef _WIN32
+/* SPURS_QOS_AUDIO=<instance prefix>: a single SPU shared by the audio
+ * synthesizer (guest priority 1) and other jobs. These workers run the
+ * policy module directly, outside SPU_QOS_INTERACTIVE's task pool. */
+static int spurs_audio_instance(const struct SpursInst* si)
+{
+    const char* prefix = getenv("SPURS_QOS_AUDIO");
+    return si->nspus == 1 && prefix && *prefix && !strncmp(si->prefix, prefix, strlen(prefix));
+}
+#endif
+
+/* Under si->lock, which serializes every transition of slot->busy. */
+static int spurs_all_busy(const struct SpursInst* si)
+{
+    for (u32 sn = 0; sn < si->nspus; sn++)
+        if (!si->slots[sn].busy) return 0;
+    return 1;
+}
+
 static DWORD WINAPI spurs_pm_worker(LPVOID p)
 {
     struct SpursPmSlot* slot = (struct SpursPmSlot*)p;
@@ -2446,18 +2487,34 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
     struct SpursInst* si = slot->instance;
 #ifdef _WIN32
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
+    const int audio = spurs_audio_instance(si);
+    int boosted = 0;
 #endif
     ps3_tprof_thread('S', (uint32_t)slot->spu_num);
     AcquireSRWLockExclusive(&si->lock);
     for (;;) {
         while (!slot->busy && !si->stopping) {
+#ifdef _WIN32
+            /* Wake promptly from idle, even after a lower-priority job. */
+            if (audio && !boosted) boosted = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0;
+#endif
             SleepConditionVariableSRW(spurs_worker_cv(si, slot), &si->lock, INFINITE, 0);
             if (!slot->busy && !si->stopping)
                 __atomic_fetch_add(&s_spurs_idle_worker_wakes, 1ull, __ATOMIC_RELAXED);
         }
         if (si->stopping && !slot->busy) break;
         t_spurs_scheduler_write = 0;   /* the module's own writes are requests */
+#ifdef _WIN32
+        const int high = audio && (vm_read8(si->ea + wkl_info_off(slot->wid) + 0x18) & 15) == 1;
+#endif
         ReleaseSRWLockExclusive(&si->lock);
+#ifdef _WIN32
+        /* Lower priority only after releasing the lock that admits jobs.
+         * Consecutive jobs at the same priority need no system call. */
+        if (high != boosted && SetThreadPriority(GetCurrentThread(),
+                high ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_NORMAL))
+            boosted = high;
+#endif
         const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
                               slot->data, slot->wid, slot->ea, slot->spu_num);
@@ -2484,7 +2541,11 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
             spurs_dispatch(si, slot->spu_num);
             ReleaseSRWLockExclusive(&s_workload_registry_lock);
         }
-        WakeAllConditionVariable(&si->wake);   /* the coordinator: contention changed */
+        /* After self-dispatch the coordinator cannot place work on a
+         * fully occupied instance. Still wake shutdown waiters as soon
+         * as the last worker leaves their workload. */
+        if (!si->active[wid] || !slot->busy || !spurs_all_busy(si))
+            WakeAllConditionVariable(&si->wake);
     }
     ReleaseSRWLockExclusive(&si->lock);
     ps3_tprof_thread_exit();
@@ -2498,6 +2559,10 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 {
     struct SpursInst* si = (struct SpursInst*)p;
     ps3_thread_name("spurs kernel");
+#ifdef _WIN32
+    if (spurs_audio_instance(si) && SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
+        fprintf(stderr, "[cellSpurs] audio scheduling for \"%s\" (priority-1 jobs)\n", si->prefix);
+#endif
     t_spurs_scheduler_write = 1;   /* every write this thread makes is bookkeeping */
     int disabled = getenv("PS3_NO_SPURS_PM") != NULL;
     unsigned kick_run = 0;
@@ -2520,20 +2585,19 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         if (!kick_pass) kick_run = 0;
         if (si->stopping) break;
         if (disabled) continue;
+        if (!kick_pass) si->pass_no++;
+        if (spurs_all_busy(si)) continue;
         u32 ea = si->ea;
         AcquireSRWLockExclusive(&s_workload_registry_lock);
-        if (!kick_pass) si->pass_no++;
+        if (spurs_real_admission()) {
+            spurs_dispatch_idle(si);
+            ReleaseSRWLockExclusive(&s_workload_registry_lock);
+            continue;
+        }
         u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
         for (u32 sn = 0; sn < si->nspus; sn++) {
             struct SpursPmSlot* slot = &si->slots[sn];
             if (slot->busy) continue;
-            if (spurs_real_admission()) {
-                if (spurs_dispatch(si, sn)) {
-                    if (s_spurs_worker_wake > 0) WakeConditionVariable(&slot->wake);
-                    else                         WakeAllConditionVariable(&si->wake);
-                }
-                continue;
-            }
             const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
             for (u32 checked = 0; checked < nwid; checked++) {
                 u32 wid = si->cursor % nwid;
@@ -2607,6 +2671,15 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
     memset(si->idle, 0, sizeof(si->idle));
     memset(si->pending, 0, sizeof(si->pending));
     spurs_worker_wake_option_read();
+#ifdef _WIN32
+    /* SPURS_AUDIO_DIRECT=0 restores the audio coordinator handoff.
+     * SPURS_DIRECT_READY=1 opts multi-SPU instances into direct admission. */
+    const char* audio = getenv("SPURS_AUDIO_DIRECT");
+    const char* multi = getenv("SPURS_DIRECT_READY");
+    si->direct_ready = s_spurs_worker_wake > 0 && !getenv("PS3_NO_SPURS_PM") &&
+        ((spurs_audio_instance(si) && !(audio && *audio == '0')) ||
+         (si->nspus > 1 && multi && *multi == '1'));
+#endif
     for (u32 sn = 0; sn < si->nspus; sn++) {
         struct SpursPmSlot* slot = &si->slots[sn];
         const CONDITION_VARIABLE wake = slot->wake;   /* kept across restarts */
@@ -2685,7 +2758,18 @@ static void spurs_scheduler_retire(u32 ea)
 static void spurs_ready_unlock(struct SpursInst* si, u32 value)
 {
     int wake = !spurs_real_admission();
-    if (value) for (u32 sn = 0; sn < si->nspus; sn++) wake |= !si->slots[sn].busy;
+#ifdef _WIN32
+    if (value && !wake && si->direct_ready && g_spurs_api_kick && si->coordinator) {
+        const int was = t_spurs_scheduler_write;
+        t_spurs_scheduler_write = 1;
+        const int dispatched = spurs_dispatch_idle(si);
+        t_spurs_scheduler_write = was;
+        if (dispatched && spurs_all_busy(si))
+            __atomic_fetch_add(&g_spurs_api_kicks, 1, __ATOMIC_RELAXED);
+    }
+#endif
+    /* Keep pending kicks and the normal wake for any remaining idle SPUs. */
+    if (value && !spurs_all_busy(si)) wake = 1;
     if (!wake) {
         ReleaseSRWLockExclusive(&s_workload_registry_lock);
         ReleaseSRWLockExclusive(&si->lock);
@@ -2764,7 +2848,7 @@ s32 cellSpursWakeUp(CellSpurs* spurs)
     /* A full pass, not a kick pass (which serves only workloads with a ready count or signal):
      * wake the coordinator out of its timed wait without setting kick. */
     __atomic_fetch_add(&g_spurs_api_kicks, 1, __ATOMIC_RELAXED);
-    if (g_spurs_api_kick) WakeAllConditionVariable(&si->wake);
+    /* spurs_api_unlock supplies the full wake. */
     spurs_api_unlock(si);
     return CELL_OK;
 }

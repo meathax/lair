@@ -161,9 +161,12 @@ static uint32_t own_text(ppu_context* ctx, const char* name)
     const char* at = strchr(name, '@'); if (!at || n == 16) return 0;
     const char* words = !strncmp(name, "lair/quit", 9) ? "QUIT TO WINDOWS" : "PC SETTINGS";
     const uint32_t len = (uint32_t)strlen(words), mem = lair_guest_new(ctx, 0x20 + 2 * len + 2 + (uint32_t)strlen(name) + 1); if (!mem) return 0;
-    GuestCall c(ctx); c.gpr[1] -= 0x200;
-    const uint32_t near_name = lair_guest_new(ctx, (uint32_t)strlen(at) + 1); if (!near_name) return 0;
-    strcpy((char*)vm_base + near_name, at + 1); c.gpr[4] = near_name; func_0068ACE8_lifted(&c);
+    GuestCall c(ctx);
+    const size_t near_len = strlen(at + 1) + 1;
+    const uint32_t near_name = near_len <= 0x180 ? (uint32_t)((c.gpr[1] - 0x200) & ~0xFull) : lair_guest_new(ctx, (uint32_t)near_len);
+    if (!near_name) return 0;
+    c.gpr[1] = (near_len <= 0x180 ? near_name : (uint32_t)c.gpr[1]) - 0x200;
+    memcpy(vm_base + near_name, at + 1, near_len); c.gpr[4] = near_name; func_0068ACE8_lifted(&c);
     const uint32_t like = (uint32_t)c.gpr[3]; if (!like) return 0;
     memcpy(vm_base + mem, vm_base + like, 0x14);
     for (uint32_t i = 0; i <= len; i++) { vm_base[mem + 0x20 + 2 * i] = 0; vm_base[mem + 0x21 + 2 * i] = (uint8_t)words[i]; }

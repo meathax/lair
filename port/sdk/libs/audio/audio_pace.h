@@ -53,6 +53,30 @@ typedef struct audio_pace_decision {
     bool reanchored;        /* the cadence restarted at now during this call */
 } audio_pace_decision;
 
+/* WASAPI recovery, in monotonic counter ticks. The normal deadline stays
+ * anchored. After a late wake the mixer already owes blocks, so avoid a
+ * second clock gain and catch up at twice normal speed. An urgent pair
+ * covers the device's next 10 ms pull, at most once per period. */
+typedef struct audio_wasapi_recovery {
+    int64_t earliest, urgent_after;
+    bool gain;
+} audio_wasapi_recovery;
+
+static inline audio_wasapi_recovery audio_wasapi_recover(int64_t now, int64_t period, int64_t late,
+                                                        int64_t urgent_after, int queued, int frames, int block)
+{
+    const bool paced = queued >= 0 && frames >= 4 * block;
+    audio_wasapi_recovery r = {0, urgent_after, false};
+    r.gain = queued >= 0 && queued <= block && (!paced || late < period / 2);
+    if (paced) {
+        if (queued < block && now >= urgent_after)
+            r.urgent_after = now + period;
+        else
+            r.earliest = now + period / 2;
+    }
+    return r;
+}
+
 static inline uint64_t audio_pace_deadline(const audio_pace_state* state)
 {
     return state->anchor_ns + (state->period_idx * AUDIO_PACE_PERIOD_NUM_NS) / AUDIO_PACE_PERIOD_DENOM;

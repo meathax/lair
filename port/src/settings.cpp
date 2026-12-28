@@ -197,9 +197,19 @@ void lair_setting_put(int id, int value)
 {
     if (id < 0 || id >= S_COUNT) return;
     value = clamp(id, value);
-    if (lair_set[id] == value) return;
+    const int old = lair_set[id];
+    if (old == value) return;
     lair_set[id] = value; lair_settings_save();
-    if (id <= S_HDR_WHITE) { video_env(); g_rsx_display_reload = 1; }
-    if (id == S_AA || id == S_ANISO) { video_live(); g_rsx_display_reload = 1; }
-    if (id == S_SHARPNESS) g_rsx_sharpness = value;
+    if (!own_video()) {
+        if (id == S_DISPLAY || id == S_RESOLUTION || id == S_VSYNC || id == S_HDR || id == S_HDR_WHITE ||
+            (id == S_WINDOW && lair_set[S_DISPLAY] == 0)) {
+            video_env();
+            if (id != S_HDR_WHITE || lair_set[S_HDR]) g_rsx_display_reload = 1;
+        }
+        if (id == S_AA || id == S_ANISO) {
+            video_live();
+            if (id == S_AA && (old >= 2 || value >= 2)) g_rsx_display_reload = 1;
+        }
+        if (id == S_SHARPNESS) g_rsx_sharpness = value;
+    }
 }

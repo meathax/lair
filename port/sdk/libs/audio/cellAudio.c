@@ -58,15 +58,12 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   #include <windows.h>
   #include <mmdeviceapi.h>
   #include <audioclient.h>
-#include <avrt.h>
-#pragma comment(lib, "avrt.lib")
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM      0x80000000
 #endif
 #ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
 #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
 #endif
-  #include <process.h>
 
   /* Define WASAPI COM GUIDs (avoids needing uuid.lib linkage for these) */
   #ifdef __cplusplus
@@ -102,6 +99,10 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 /* Portable threading */
 #ifdef _WIN32
   #include <windows.h>
+  #include <process.h>
+  #include <avrt.h>
+  #include <stdarg.h>
+  #pragma comment(lib, "avrt.lib")
   typedef HANDLE thread_t;
   typedef CRITICAL_SECTION mutex_t;
   #define mutex_init(m)    InitializeCriticalSection(m)
@@ -175,6 +176,85 @@ static mutex_t       s_audio_mutex;
 /* Output mix buffer (stereo, one block worth) */
 static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
 static unsigned long long g_audio_gaps, g_audio_gap_blocks;   /* AUDIO_GAPS totals */
+#ifdef _WIN32
+static int s_audio_timing;               /* AUDIO_TIMING: Windows mixer only */
+static u32 s_audio_empty;                /* ports that just entered silence */
+
+/* Only the mixer produces these lines. Never take stderr's lock or wait
+ * for room on that thread: a stalled log pipe can outlast the audio ring.
+ * The consumer owns a slot until fputs completes, even across wrap. */
+enum { AUDIO_LOG_SLOTS = 64 };
+static struct {
+    HANDLE worker, wake;
+    unsigned head, tail, dropped, stop;
+    char lines[AUDIO_LOG_SLOTS][640];
+} s_audio_log;
+
+static unsigned __stdcall audio_log_worker(void* arg)
+{
+    (void)arg;
+    SetThreadDescription(GetCurrentThread(), L"cellAudio diagnostics");
+    for (;;) {
+        WaitForSingleObject(s_audio_log.wake, INFINITE);
+        const unsigned stop = __atomic_load_n(&s_audio_log.stop, __ATOMIC_ACQUIRE);
+        unsigned tail = __atomic_load_n(&s_audio_log.tail, __ATOMIC_RELAXED);
+        const unsigned head = __atomic_load_n(&s_audio_log.head, __ATOMIC_ACQUIRE);
+        while (tail != head) {
+            fputs(s_audio_log.lines[tail % AUDIO_LOG_SLOTS], stderr);
+            __atomic_store_n(&s_audio_log.tail, ++tail, __ATOMIC_RELEASE);
+        }
+        const unsigned lost = __atomic_exchange_n(&s_audio_log.dropped, 0, __ATOMIC_RELAXED);
+        if (lost) fprintf(stderr, "[audio-log] dropped %u diagnostic records\n", lost);
+        if (stop) return 0;
+    }
+}
+
+static void audio_log_start(void)
+{
+    const char* timing = getenv("AUDIO_TIMING");
+    if (!(timing && *timing && *timing != '0') && !getenv("AUDIO_RATE") &&
+        !getenv("AUDIO_GAPS") && !getenv("AUDIO_WRITEPOS") && !getenv("AUDIO_PEAK")) return;
+    s_audio_log.head = s_audio_log.tail = s_audio_log.dropped = s_audio_log.stop = 0;
+    s_audio_log.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (s_audio_log.wake) {
+        s_audio_log.worker = (HANDLE)_beginthreadex(NULL, 0, audio_log_worker, NULL, 0, NULL);
+        if (s_audio_log.worker) return;
+        CloseHandle(s_audio_log.wake);
+        s_audio_log.wake = NULL;
+    }
+    fprintf(stderr, "[audio-log] diagnostics disabled: could not start logger\n");
+}
+
+/* Called by the owner after joining the mixer, outside the audio lock. */
+static void audio_log_stop(void)
+{
+    if (!s_audio_log.worker) return;
+    __atomic_store_n(&s_audio_log.stop, 1, __ATOMIC_RELEASE);
+    SetEvent(s_audio_log.wake);
+    WaitForSingleObject(s_audio_log.worker, INFINITE);
+    CloseHandle(s_audio_log.worker);
+    CloseHandle(s_audio_log.wake);
+    s_audio_log.worker = s_audio_log.wake = NULL;
+}
+
+static void audio_diag(const char* fmt, ...)
+{
+    if (!s_audio_log.worker) return;
+    const unsigned head = __atomic_load_n(&s_audio_log.head, __ATOMIC_RELAXED);
+    if (head - __atomic_load_n(&s_audio_log.tail, __ATOMIC_ACQUIRE) >= AUDIO_LOG_SLOTS) {
+        __atomic_fetch_add(&s_audio_log.dropped, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(s_audio_log.lines[head % AUDIO_LOG_SLOTS], sizeof s_audio_log.lines[0], fmt, args);
+    va_end(args);
+    __atomic_store_n(&s_audio_log.head, head + 1, __ATOMIC_RELEASE);
+    SetEvent(s_audio_log.wake);
+}
+#else
+#define audio_diag(...) fprintf(stderr, __VA_ARGS__)
+#endif
 
 /* The host's hold on the output (dod3: DOD3_UNFOCUSED, the window out of
  * focus). 1: mixed as usual, played as silence. 2: paused -- the ports are
@@ -627,6 +707,7 @@ static void audio_mix_one_block(void)
         { static int wp = -1; if (wp < 0) wp = getenv("AUDIO_WRITEPOS") ? 1 : 0;
           if (wp) {
               static u8 was[CELL_AUDIO_PORT_MAX][32]; static u32 hist[CELL_AUDIO_PORT_MAX][32]; static u32 total[CELL_AUDIO_PORT_MAX];
+              const u32 before = total[p];
               const u32 pub = (u32)(port->read_index % nblock);
               for (u32 b = 0; b < nblock && b < 32; b++) {
                   const float* bp = port->buffer + b * CELL_AUDIO_BLOCK_SAMPLES * nch;
@@ -635,10 +716,17 @@ static void audio_mix_one_block(void)
                   if (nz && !was[p][b]) { hist[p][(b + nblock - pub) % nblock]++; total[p]++; }
                   was[p][b] = (u8)nz;
               }
-              if (total[p] && (total[p] % 1000) == 0) {
-                  fprintf(stderr, "[audio-writepos] port %d (%u blocks): writes land at published+", p, nblock);
-                  for (u32 k = 0; k < nblock && k < 32; k++) if (hist[p][k]) fprintf(stderr, " %u:%u", k, hist[p][k]);
-                  fprintf(stderr, "  (of %u)%c", total[p], 10);
+              /* A batch can cross a threshold or sit on it for many ticks.
+               * Never repeat the same diagnostic while the producer stalls. */
+              if (total[p] / 1000 != before / 1000) {
+                  char counts[32 * 16 + 1] = {0};
+                  size_t len = 0;
+                  for (u32 k = 0; k < nblock && k < 32 && len + 1 < sizeof counts; k++) if (hist[p][k]) {
+                      const int wrote = snprintf(counts + len, sizeof counts - len, " %u:%u", k, hist[p][k]);
+                      if (wrote > 0) len += (size_t)wrote < sizeof counts - len ? (size_t)wrote : sizeof counts - len - 1;
+                  }
+                  audio_diag("[audio-writepos] port %d (%u blocks): writes land at published+%s  (of %u)\n",
+                             p, nblock, counts, total[p]);
               }
           } }
         /* Read one block at the current read_index -- or AUDIO_LAG_BLOCKS
@@ -673,7 +761,7 @@ static void audio_mix_one_block(void)
                     map[b] = nz ? '#' : '.';
                 }
                 map[b] = 0;
-                fprintf(stderr, "[audio-ring] port %d ridx=%llu blk=%u ring=[%s]\n",
+                audio_diag("[audio-ring] port %d ridx=%llu blk=%u ring=[%s]\n",
                         p, (unsigned long long)port->read_index, block_idx, map);
             } } }
 
@@ -683,7 +771,11 @@ static void audio_mix_one_block(void)
          * logged with the RSX frame it ended in, to line up with
          * [stutter]/[frametime]; longer runs are taken to be real silence. */
         { static int s_gaps = -1; if (s_gaps < 0) s_gaps = getenv("AUDIO_GAPS") ? 1 : 0;
+#ifdef _WIN32
+          if (s_gaps || s_audio_timing) {
+#else
           if (s_gaps) {
+#endif
               static u32 run[CELL_AUDIO_PORT_MAX]; static u8 heard[CELL_AUDIO_PORT_MAX];
               static unsigned logged;
               /* AUDIO_GAPS=<n>: how many gaps to log one by one (default 400);
@@ -694,11 +786,16 @@ static void audio_mix_one_block(void)
               const u32* w = (const u32*)src;
               u32 k = 0;
               while (k < n && !w[k]) k++;
-              if (k == n) run[p]++;
+              if (k == n) {
+#ifdef _WIN32
+                  if (s_audio_timing && !run[p] && heard[p]) s_audio_empty |= 1u << p;
+#endif
+                  run[p]++;
+              }
               else {
                   if (run[p] && run[p] <= 40 && heard[p]) {
                       g_audio_gaps++; g_audio_gap_blocks += run[p];
-                      if (logged++ < cap) {
+                      if (s_gaps && logged++ < cap) {
                           /* The ring now: '#' a block with data, '.' cleared, 'R' the one just read. */
                           char map[40]; u32 b;
                           for (b = 0; b < nblock && b < 32; b++) {
@@ -708,7 +805,7 @@ static void audio_mix_one_block(void)
                               map[b] = b == block_idx ? 'R' : (nz ? '#' : '.');
                           }
                           map[b] = 0;
-                          fprintf(stderr, "[audio-gap] port %d: %u block(s) (%.1f ms) not written in time, "
+                          audio_diag("[audio-gap] port %d: %u block(s) (%.1f ms) not written in time, "
                                   "ending at frame %u; ring [%s] published %u\n", p, run[p],
                                   run[p] * CELL_AUDIO_BLOCK_SAMPLES * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
                                   g_rsx_engine_frame, map, (unsigned)(port->read_index % nblock));
@@ -868,9 +965,10 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
      * the scheduler class Windows reserves for audio engines, ahead of every
      * normal and high-priority thread of the game. AUDIO_MMCSS=0 turns it
      * off; without avrt (or if it refuses) the thread is TIME_CRITICAL. */
+    HANDLE mm = NULL;
     { const char* e = getenv("AUDIO_MMCSS");
       DWORD task_index = 0;
-      HANDLE mm = (e && e[0] == '0') ? NULL : AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
+      mm = (e && e[0] == '0') ? NULL : AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
       if (mm) AvSetMmThreadPriority(mm, AVRT_PRIORITY_HIGH);
       else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
       SetThreadDescription(GetCurrentThread(), L"cellAudio mixer");
@@ -899,12 +997,26 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     unsigned long long blocks = 0;
     const long long period = (long long)CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE;
     HANDLE pace_timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-    long long full_since = 0;
+    if (!pace_timer) pace_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+    long long earliest = 0;
+#if AUDIO_BACKEND_WASAPI
+    long long full_since = 0, urgent_after = 0;
+#endif
+    /* The pacing anchor moves on drift or a long pause. Keep an independent
+     * clock for AUDIO_TIMING so those corrections cannot hide the pause. */
+    const char* trace = getenv("AUDIO_TIMING");
+    s_audio_timing = trace && *trace && *trace != '0';
+    const long long start = q0.QuadPart;
+    long long previous = 0;
+    unsigned traces = 0;
+    if (s_audio_timing) audio_diag("[cellAudio] AUDIO_TIMING origin=%.6f QPC seconds\n",
+                                (double)start / qf.QuadPart);
     while (s_mix_thread_running) {
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         const long long due = q0.QuadPart + (long long)blocks * period;
-        if (now.QuadPart < due) {
-            const long long wait_us = (due - now.QuadPart) * 1000000LL / qf.QuadPart;
+        const long long wake = due > earliest ? due : earliest;
+        if (now.QuadPart < wake) {
+            const long long wait_us = (wake - now.QuadPart) * 1000000LL / qf.QuadPart;
             if (wait_us > 1200 && pace_timer) {
                 LARGE_INTEGER rel; rel.QuadPart = -(wait_us - 400) * 10;   /* leave the tail to the spin */
                 SetWaitableTimer(pace_timer, &rel, 0, NULL, NULL, FALSE);
@@ -916,8 +1028,10 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         }
         /* More than 50 ms behind (a debugger stop, the device going away):
          * drop the backlog instead of mixing it in a burst. */
-        if (now.QuadPart - due > qf.QuadPart / 20) q0.QuadPart = now.QuadPart - (long long)blocks * period;
+        const int reset = now.QuadPart - due > qf.QuadPart / 20;
+        if (reset) q0.QuadPart = now.QuadPart - (long long)blocks * period;
         int room = audio_backend_room();
+        int queued = -1;
 #if AUDIO_BACKEND_WASAPI
         /* Full for 200 ms: the device stopped taking sound without reporting
          * an error, as a driver may around sleep. Slipping on would stop the
@@ -927,29 +1041,48 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         else if (now.QuadPart - full_since > qf.QuadPart / 5) { audio_out_drop(); room = -1; }
         /* Device queue under half a block: it is about to play silence (an
          * audible click/stutter). AUDIO_RATE reports how often. */
-        if (room >= 0 && blocks > 64 &&
-            (UINT32)room + CELL_AUDIO_BLOCK_SAMPLES / 2 >= s_out->frames) g_audio_underruns++;
+        if (room >= 0) queued = (int)s_out->frames - room;
+        if (queued >= 0 && blocks > 64 && queued <= CELL_AUDIO_BLOCK_SAMPLES / 2) g_audio_underruns++;
 #endif
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { q0.QuadPart += period; g_audio_slips++; continue; }   /* DAC slower: slip */
-        if (room >= 0 && (UINT32)room >= s_out->frames - CELL_AUDIO_BLOCK_SAMPLES && blocks > 8)
-            { q0.QuadPart -= period; g_audio_gains++; }                                           /* DAC faster: gain */
+#if AUDIO_BACKEND_WASAPI
+        const audio_wasapi_recovery recovery = audio_wasapi_recover(
+            now.QuadPart, period, reset ? 0 : now.QuadPart - due, urgent_after,
+            queued, s_out ? (int)s_out->frames : 0, CELL_AUDIO_BLOCK_SAMPLES);
+        earliest = recovery.earliest;
+        urgent_after = recovery.urgent_after;
+        if (recovery.gain && blocks > 8) { q0.QuadPart -= period; g_audio_gains++; }
+#endif
         blocks++;
         if (g_audio_hold == 2) {
+            previous = 0;
             memset(s_mix_buffer, 0, sizeof s_mix_buffer);
             audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
             continue;
         }
+        LARGE_INTEGER checked, mixed, sent;
+        unsigned long long gaps_before = 0;
+        if (s_audio_timing) {
+            QueryPerformanceCounter(&checked);
+#if AUDIO_BACKEND_SDL2
+            if (room >= 0) queued = (int)audio_backend_queued_samples();
+#endif
+            gaps_before = g_audio_gap_blocks;
+            s_audio_empty = 0;
+        }
         /* Mix and submit one block */
         audio_mix_one_block();
+        if (s_audio_timing) QueryPerformanceCounter(&mixed);
         if (g_audio_hold) memset(s_mix_buffer, 0, sizeof s_mix_buffer);
         /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
          * "is any port producing sound" is answerable (LBP Bink movie audio). */
         { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
           if (_ap) { static unsigned _n = 0; const float pk = audio_mix_peak();
             if ((++_n % 200) == 0 || (pk > 0.001f && _n < 40))
-                fprintf(stderr, "[audio-peak] block#%u peak=%.4f\n", _n, pk); } }
+                audio_diag("[audio-peak] block#%u peak=%.4f\n", _n, pk); } }
         audio_dump_mix();
         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+        if (s_audio_timing) QueryPerformanceCounter(&sent);
         /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
           if (on) { static ULONGLONG t0; static unsigned n, z; static unsigned long long d0, u0;
@@ -958,10 +1091,9 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
               if (!nz) z++; }
             if (now - t0 >= 5000) {
                 static unsigned long long g0, gb0;
-                fprintf(stderr, "[audio-rate] gaps %llu (%llu blocks, %.1f%% of the window); ",
-                        g_audio_gaps - g0, g_audio_gap_blocks - gb0, n ? 100.0 * (g_audio_gap_blocks - gb0) / n : 0.0);
-                g0 = g_audio_gaps; gb0 = g_audio_gap_blocks;
-                fprintf(stderr, "%.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, device buf %u, holes %u+%u%c",
+                audio_diag("[audio-rate] gaps %llu (%llu blocks, %.1f%% of the window); "
+                        "%.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, device buf %u, holes %u+%u%c",
+                        g_audio_gaps - g0, g_audio_gap_blocks - gb0, n ? 100.0 * (g_audio_gap_blocks - gb0) / n : 0.0,
                         n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
                         g_audio_underruns - u0,
                 #if AUDIO_BACKEND_WASAPI
@@ -969,15 +1101,41 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
 #else
                         0u, g_audio_holes[0], g_audio_holes[1], 10);
 #endif
-                fprintf(stderr, "[audio-rate] drift: slipped %llu, gained %llu blocks so far%c",
+                g0 = g_audio_gaps; gb0 = g_audio_gap_blocks;
+                audio_diag("[audio-rate] drift: slipped %llu, gained %llu blocks so far%c",
                         g_audio_slips, g_audio_gains, 10);
                 g_audio_holes[0] = g_audio_holes[1] = 0;
                 n = z = 0; d0 = g_audio_dropped; u0 = g_audio_underruns; t0 = now; } } }
 
         /* Notify event queues */
         audio_notify_event_queues();
+        if (s_audio_timing) {
+            extern uint32_t g_rsx_engine_frame;
+            LARGE_INTEGER end;
+            QueryPerformanceCounter(&end);
+            const long long dt = previous ? now.QuadPart - previous : 0;
+            previous = now.QuadPart;
+            /* One sparse record after submission, never while holding the
+             * port lock. An empty port can be intentional silence. gap is
+             * the number of raw zero blocks on recovery (AUDIO_GAPS). */
+            if (dt > qf.QuadPart / 20 || end.QuadPart - now.QuadPart > qf.QuadPart / 20 ||
+                (traces < 200 && (dt >= period * 2 || now.QuadPart - due >= period ||
+                end.QuadPart - now.QuadPart >= period || s_audio_empty || gaps_before != g_audio_gap_blocks ||
+                (queued >= 0 && queued <= CELL_AUDIO_BLOCK_SAMPLES / 2)))) {
+                const double ms = 1000.0 / qf.QuadPart;
+                traces++;
+                audio_diag("[audio-timing] t=%.2fms frame=%u block=%llu dt=%.2f late=%.2f "
+                        "device=%.2f mix=%.2f submit=%.2f post=%.2f queued=%d empty=0x%X gap=%llu\n",
+                        (now.QuadPart - start) * ms, g_rsx_engine_frame, blocks, dt * ms,
+                        (now.QuadPart - due) * ms, (checked.QuadPart - now.QuadPart) * ms,
+                        (mixed.QuadPart - checked.QuadPart) * ms, (sent.QuadPart - mixed.QuadPart) * ms,
+                        (end.QuadPart - sent.QuadPart) * ms, queued, s_audio_empty, g_audio_gap_blocks - gaps_before);
+            }
+        }
     }
 
+    if (pace_timer) CloseHandle(pace_timer);
+    if (mm) AvRevertMmThreadCharacteristics(mm);
     printf("[cellAudio] Mixing thread stopped\n");
     return 0;
 }
@@ -1101,9 +1259,11 @@ static int audio_start_mix_thread(void)
     s_mix_thread_running = 1;
 
 #ifdef _WIN32
+    audio_log_start();
     s_mix_thread = (HANDLE)_beginthreadex(NULL, 0, audio_mix_thread_func,
                                            NULL, 0, NULL);
     if (!s_mix_thread) {
+        audio_log_stop();
         s_mix_thread_running = 0;
         return -1;
     }
@@ -1122,7 +1282,8 @@ static void audio_stop_mix_thread(void)
     s_mix_thread_running = 0;
 #ifdef _WIN32
     if (s_mix_thread) {
-        WaitForSingleObject(s_mix_thread, 2000);
+        WaitForSingleObject(s_mix_thread, s_audio_log.worker ? INFINITE : 2000);
+        audio_log_stop();
         CloseHandle(s_mix_thread);
         s_mix_thread = NULL;
     }

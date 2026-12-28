@@ -104,7 +104,7 @@ static u64 get_timestamp_ns(void)
 
 static int  s_gcm_initialized = 0;
 static u32  s_flip_mode   = CELL_GCM_DISPLAY_VSYNC;
-static u32  s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+static volatile u32 s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
 /* Flip requests (each puts the status back to WAITING) and the request a
  * pending flip completion was marked for: a completion delivered late must not
  * mark DONE a flip requested after it (see ppu_gcm_pump). */
@@ -207,9 +207,7 @@ static void gcm_flip_adaptive_poll(void);   /* below */
 
 int cellGcm_take_flip_pending(void)
 {
-    int v = s_flip_pending;
-    s_flip_pending = 0;
-    return v;
+    return __atomic_exchange_n(&s_flip_pending, 0, __ATOMIC_ACQ_REL);
 }
 
 
@@ -1159,9 +1157,11 @@ static void gcm_flip_adaptive_poll(void)
  * and mark a vblank+flip tick pending for the main thread to deliver. */
 static u32 s_fifo_getoff;   /* tentative: defined below */
 
+static volatile int s_vblank_ticked = 0;
 void cellGcm_request_tick(void)
 {
-    s_vblank_count++;
+    __atomic_store_n(&s_vblank_ticked, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_vblank_count, 1, __ATOMIC_RELAXED);
     if (gcm_flip_adaptive()) { GCM_PENDING_SET(1); gcm_flip_adaptive_poll(); return; }
     /* GCM_FLIP_NEEDS_FIFO=1: only mark a flip pending once the walker has
      * actually consumed up to `put`.
@@ -1189,12 +1189,11 @@ void cellGcm_request_tick(void)
      * was still waiting to execute. Flips that never went through the stream
      * are unaffected. The completion is stamped with the flip requested last
      * (see ppu_gcm_pump). */
-    if (gcm_flip_executed_take()) {
-        FLIP_LOCK(); s_flip_tick_seq = s_flip_req_seq; s_last_flip_time = ps3_system_time_us(); FLIP_UNLOCK();
-        GCM_PENDING_SET(3);
-    } else {
-        GCM_PENDING_SET(1);
-    }
+    FLIP_LOCK();
+    const int waiting = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
+    if (waiting) { s_flip_tick_seq = s_flip_req_seq; s_last_flip_time = ps3_system_time_us(); }
+    FLIP_UNLOCK();
+    GCM_PENDING_SET(waiting ? 3 : 1);
 }
 
 /* Deliver pending handlers on the calling host thread. Serialize the entire
@@ -1400,7 +1399,12 @@ void ppu_gcm_pump(void)
 
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
  * caller other than the ticker still works) -- delivery stays on the main thread. */
-void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+void cellGcmTickVBlank(void)
+{
+    __atomic_store_n(&s_vblank_ticked, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_vblank_count, 1, __ATOMIC_RELAXED);
+    GCM_PENDING_SET(1);
+}
 /* Only deliver a flip completion when a flip is actually outstanding.
  *
  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
@@ -2610,11 +2614,17 @@ static void gcm_walker_wake_event(void) { SetEvent(s_gcm_kick_ev); }
 static void (*s_gcm_walker_wake_fn)(void);
 void* cellGcm_fifo_kick_event(void)
 {
-    if (!s_gcm_kick_ev) {
-        s_gcm_kick_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
-        if (s_gcm_kick_ev) __atomic_store_n(&s_gcm_walker_wake_fn, gcm_walker_wake_event, __ATOMIC_RELEASE);
+    HANDLE ev = (HANDLE)InterlockedCompareExchangePointer((PVOID volatile*)&s_gcm_kick_ev, NULL, NULL);
+    if (!ev) {
+        HANDLE fresh = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (fresh) {
+            HANDLE prev = (HANDLE)InterlockedCompareExchangePointer((PVOID volatile*)&s_gcm_kick_ev, fresh, NULL);
+            if (prev) { CloseHandle(fresh); ev = prev; }
+            else ev = fresh;
+            __atomic_store_n(&s_gcm_walker_wake_fn, gcm_walker_wake_event, __ATOMIC_RELEASE);
+        }
     }
-    return (void*)s_gcm_kick_ev;
+    return (void*)ev;
 }
 /* Wake the walker's idle wait, if anything waits on the kick event, and a
  * host that wakes its walker itself (g_gcm_fifo_kick_hook). */
@@ -2687,8 +2697,8 @@ void cellGcm_ref_on_poll(void)
         dry = (s_ref_qhead == s_ref_qtail);
     }
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
-    if (dry && s_gcm_kick_ev)
-        SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
+    if (dry)
+        gcm_walker_wake();       /* dry: ask the present thread to walk */
 }
 
 static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began waiting on the current acquire */
@@ -3191,9 +3201,9 @@ static u32 gcm_fifo_joined(const u8* p, u32 room)
 
 /* Packets of plain NV4097 methods from get on, as many as follow one another
  * before put, a positioned flip, or anything else the walker's loop has to
- * look at (a jump, a call, a NOP, a flip marker, a semaphore, another
+ * look at (a jump, a call, a flip marker, a semaphore, another
  * subchannel, a page's end in the middle of a packet): each goes to the draw
- * engine whole. Returns how many it took, at most `max`.
+ * engine whole. Returns the budget used, one per packet or NOP, at most `max`.
  *
  * Only under fifo_fast, where a word of such a packet is
  * rsx_draw_engine_method and nothing else, and with no diagnostic on that
@@ -3205,6 +3215,8 @@ static int gcm_fifo_packets(u32 put, int max, u32 last_subch)
     u32* regs = NULL;
     const u8* klass = NULL;
     const int view = rsx_draw_engine_store_view(&regs, &klass);
+    /* Subchannel 0, plus 1 if it also carries 3D methods. */
+    const u32 invalid = 0xA000E003u & ~(last_subch << 13);
     int n = 0;
     while (n < max) {
         if ((off >> 20) != page) {
@@ -3216,26 +3228,59 @@ static int gcm_fifo_packets(u32 put, int max, u32 last_subch)
         const u8* p = base + (off & 0xFFFFFu);
         u32 w; memcpy(&w, p, 4);
         w = __builtin_bswap32(w);
-        if (w & 0xA0000003u) break;                     /* not a method header */
+        /* Subchannel 0 BEGIN/END, one argument. Its class always calls the
+         * method handler, so skip the generic packet and run classification.
+         * Keep a split packet on the normal cross-page path. */
+        if (view && w == 0x00041808u && (off & 0xFFFFFu) <= 0xFFFF8u) {
+            if (off < put) s_last_ring_off = off + 4u;
+            s_tr_off[s_tr_i % GCM_TRACE_N] = off;
+            s_tr_w[s_tr_i++ % GCM_TRACE_N] = w;
+            u32 arg; memcpy(&arg, p + 4u, 4);
+            u32 skip = 0;
+            if (!arg) {
+                u32 room = 0x100000u - (off & 0xFFFFFu);
+                if (put > off && put - off < room) room = put - off;
+                const u32 flip = s_pos_flip_io;
+                if (flip > off && flip - off < room) room = flip - off;
+                skip = gcm_fifo_joined(p, room);
+            }
+            if (!skip) rsx_draw_engine_method(0x1808u, __builtin_bswap32(arg));
+            off += skip ? skip : 8u;
+            s_fifo_getoff = off;
+            n++;
+            if (off == put || off == s_pos_flip_io) break;
+            continue;
+        }
+        if (w & invalid) break;                     /* not a method header */
         const u32 count = (w >> 18) & 0x7FFu, idx = (w >> 2) & 0x7FFu, ni = (w >> 30) & 1u;
-        if (!count || ((w >> 13) & 7u) > last_subch) break;
+        if (!count) {
+            /* Keep alignment padding between packets on this page walk.
+             * Leave leading zeros to the outer loop (only a real packet
+             * clears park_off). One trace entry per run, one tick per word. */
+            if (w || !n) break;
+            s_tr_off[s_tr_i % GCM_TRACE_N] = off;
+            s_tr_w[s_tr_i++ % GCM_TRACE_N] = 0;
+            u32 lim = (off | 0xFFFFFu) + 1u;
+            if (put > off && put < lim) lim = put;
+            const u32 flip = s_pos_flip_io;
+            if (flip > off && flip < lim) lim = flip;
+            const int in_ring = off < put;
+            do {
+                off += 4u; p += 4u; n++;
+                if (off >= lim || n == max) break;
+                memcpy(&w, p, 4);
+            } while (!w);
+            if (in_ring) s_last_ring_off = off;
+            s_fifo_getoff = off;
+            if (off == put || off == flip) break;
+            continue;
+        }
         if (idx + (ni ? 1u : count) > s_walk_next[idx]) break;
         if ((off & 0xFFFFFu) + 4u + count * 4u > 0x100000u) break;
         if (off < put) s_last_ring_off = off + 4u;
         s_tr_off[s_tr_i % GCM_TRACE_N] = off;
         s_tr_w[s_tr_i % GCM_TRACE_N] = w;
         s_tr_i++;
-        if (view && w == 0x00041808u && !p[4] && !p[5] && !p[6] && !p[7]) {
-            u32 room = 0x100000u - (off & 0xFFFFFu);
-            if (put > off && put - off < room) room = put - off;
-            if (s_pos_flip_io > off && s_pos_flip_io - off < room) room = s_pos_flip_io - off;
-            const u32 skip = gcm_fifo_joined(p, room);
-            if (skip) {
-                off += skip; s_fifo_getoff = off; n++;
-                if (off == put || off == s_pos_flip_io) break;
-                continue;
-            }
-        }
         u32 i = 0;
         if (view) {
             const u32 inc = ni ^ 1u;
@@ -4370,8 +4415,7 @@ static void gcm_fifo_next_segment(u32 ctx)
     /* The JUMP has to be in memory before `put` lets the walker reach it. */
     atomic_thread_fence(memory_order_release);
     vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_cur);      /* put: up to the JUMP */
-    if (s_gcm_kick_ev) SetEvent(s_gcm_kick_ev);          /* start the walker now */
-    if (g_gcm_fifo_kick_hook) g_gcm_fifo_kick_hook();    /* a host that wakes it itself */
+    gcm_walker_wake();          /* start the walker now */
     /* The walker is a whole lap behind only if it is still inside the next
      * segment. Bounded on no progress, like the recycle wait below. */
     int idle = 0;
@@ -4685,13 +4729,13 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
      * the drain does this half when it reaches it (see the 0xFEAD case). */
     if (!in_fifo) {
         s_current_display_buffer_id = bufferId;
-        s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
+        __atomic_store_n(&s_flip_pending, 1, __ATOMIC_RELEASE);   /* ticker: present BEFORE the next drain */
         s_flip_request_count++;
-        s_flip_direct_pending = 1;
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
      * until the present thread's cellGcmTickFlip marks it done (vsync). */
     FLIP_LOCK();
+    if (!in_fifo) s_flip_direct_pending = 1;
     s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
     s_flip_req_seq++;
     FLIP_UNLOCK();
@@ -4732,7 +4776,7 @@ static int gcm_word_into_fifo(u32 ctx, u32 word, int allow_wrap)
     /* Never near the end: those bytes are the title's reserve before its
      * ring wraps, and the recycle above keys on them. On a segmented ring a
      * full segment is closed first instead. */
-    if (!gcm_ctx_room(ctx, 8)) return 0;
+    if (!gcm_ctx_room(ctx, allow_wrap ? 8u : 4u)) return 0;
     const u32 end = vm_read32(ctx + 4), cur = vm_read32(ctx + 8);
     if (gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
     vm_write32(cur, word);
@@ -5801,8 +5845,10 @@ s32 cellGcmUnreserveIoMapSize(u32 size)
 /* Return incrementing VBlank counter */
 u32 cellGcmGetVBlankCount(void)
 {
-    /* Approximate: increment each time queried (games use this for timing) */
-    return s_vblank_count++;
+    if (__atomic_load_n(&s_vblank_ticked, __ATOMIC_RELAXED))
+        return __atomic_load_n(&s_vblank_count, __ATOMIC_RELAXED);
+    /* Fallback without a ticker thread: increment each time queried. */
+    return __atomic_fetch_add(&s_vblank_count, 1, __ATOMIC_RELAXED);
 }
 
 /* Return tile info for a given index */
@@ -5933,7 +5979,9 @@ s32 cellGcmSetFlipImmediate(u32 bufferId)
 /* Set flip status directly */
 void cellGcmSetFlipStatus(u32 status)
 {
+    FLIP_LOCK();
     s_flip_status = status;
+    FLIP_UNLOCK();
 }
 
 /* Store graphics handler callback */

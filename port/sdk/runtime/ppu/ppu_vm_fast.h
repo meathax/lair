@@ -80,14 +80,21 @@ void     vm_write64_slow(uint64_t addr, uint64_t val);
 #define PPU_VM_INLINE static __forceinline
 #endif
 
+/* SPUs can mark a page concurrently with lifted code. Match the atomic
+ * updates in ppu_vm_page_update without adding a fence to ordinary accesses. */
+PPU_VM_INLINE unsigned char ppu_vm_page_load(uint32_t a)
+{
+    return __atomic_load_n(&g_ppu_vm_page[a >> 16], __ATOMIC_RELAXED);
+}
+
 PPU_VM_INLINE int ppu_vm_load_fast_ok(uint32_t a)
 {
-    return g_ppu_vm_page[a >> 16] & PPU_VM_PAGE_RD;
+    return ppu_vm_page_load(a) & PPU_VM_PAGE_RD;
 }
 
 PPU_VM_INLINE int ppu_vm_store_fast_ok(uint32_t a)
 {
-    return g_ppu_vm_page[a >> 16] & PPU_VM_PAGE_ST;
+    return ppu_vm_page_load(a) & PPU_VM_PAGE_ST;
 }
 
 PPU_VM_INLINE uint8_t vm_fastb_read8(const uint8_t* base, uint64_t ea)
@@ -178,7 +185,7 @@ PPU_VM_INLINE int ppu_vm_frame_ok(uint64_t sp, long lo, long hi)
 {
     const int64_t a = (int64_t)(uint32_t)sp + lo, b = (int64_t)(uint32_t)sp + hi - 1;
     if (__builtin_expect(((uint64_t)(a | b) >> 32) != 0, 0)) return 0;
-    return (g_ppu_vm_page[a >> 16] & g_ppu_vm_page[b >> 16] & (PPU_VM_PAGE_RD | PPU_VM_PAGE_ST))
+    return (ppu_vm_page_load(a) & ppu_vm_page_load(b) & (PPU_VM_PAGE_RD | PPU_VM_PAGE_ST))
            == (PPU_VM_PAGE_RD | PPU_VM_PAGE_ST);
 }
 #define PPU_FRAME_INIT(sp, lo, hi) \
@@ -204,24 +211,27 @@ PPU_VM_INLINE uint64_t ppu_frame_read64(int ok, const uint8_t* p, const uint8_t*
     if (__builtin_expect(ok, 1)) { uint64_t v = *(volatile const uint64_t*)p; return __builtin_bswap64(v); }
     return vm_fastb_read64(base, ea);
 }
+/* An SPU can reserve a page after the run or frame test. Use the current
+ * store bit at each write, just as a scalar store does. Keep the cached
+ * address in the interface so PPU_RUN_VERIFY still checks it. */
 PPU_VM_INLINE void ppu_frame_write8(int ok, uint8_t* p, uint8_t* base, uint64_t ea, uint8_t v)
 {
-    if (__builtin_expect(ok, 1)) { *(volatile uint8_t*)p = v; return; }
+    (void)ok; (void)p;
     vm_fastb_write8(base, ea, v);
 }
 PPU_VM_INLINE void ppu_frame_write16(int ok, uint8_t* p, uint8_t* base, uint64_t ea, uint16_t v)
 {
-    if (__builtin_expect(ok, 1)) { *(volatile uint16_t*)p = __builtin_bswap16(v); return; }
+    (void)ok; (void)p;
     vm_fastb_write16(base, ea, v);
 }
 PPU_VM_INLINE void ppu_frame_write32(int ok, uint8_t* p, uint8_t* base, uint64_t ea, uint32_t v)
 {
-    if (__builtin_expect(ok, 1)) { *(volatile uint32_t*)p = __builtin_bswap32(v); return; }
+    (void)ok; (void)p;
     vm_fastb_write32(base, ea, v);
 }
 PPU_VM_INLINE void ppu_frame_write64(int ok, uint8_t* p, uint8_t* base, uint64_t ea, uint64_t v)
 {
-    if (__builtin_expect(ok, 1)) { *(volatile uint64_t*)p = __builtin_bswap64(v); return; }
+    (void)ok; (void)p;
     vm_fastb_write64(base, ea, v);
 }
 /* e: the access's offset from the sp PPU_FRAME_INIT was given. */
@@ -244,8 +254,13 @@ PPU_VM_INLINE void ppu_frame_write64(int ok, uint8_t* p, uint8_t* base, uint64_t
  * its own: a stretch that wraps fails the test. */
 PPU_VM_INLINE int ppu_vm_run_ok(uint32_t a, uint32_t span, unsigned bits)
 {
+#ifndef PPU_RUN_VERIFY
+    /* Store-only runs no longer consume a cached permission. Avoid
+     * issuing two extra atomic loads for a result nobody uses. */
+    if (bits == PPU_VM_PAGE_ST) return 0;
+#endif
     const uint32_t b = a + span - 1u;
-    return (b >= a) & ((g_ppu_vm_page[a >> 16] & g_ppu_vm_page[b >> 16] & bits) == bits);
+    return (b >= a) & ((ppu_vm_page_load(a) & ppu_vm_page_load(b) & bits) == bits);
 }
 #define PPU_RUN_VARS(k) int _rk##k; uint8_t* _rb##k;
 #define PPU_RUN(k, reg, lo, span, bits) \

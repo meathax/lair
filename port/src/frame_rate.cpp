@@ -71,7 +71,7 @@ static void shown(double t)
     fresh = false; last[n++ % 5] = d;
     double s[5]; std::copy(last, last + 5, s); std::sort(s, s + 5);
     const double mid = (s[1] + s[2] + s[3]) / 3, pace = s_pace;
-    if (!pace || s[4] < s[0] * 1.3 && (mid > pace * 1.3 || mid < pace / 1.3)) { s_pace = mid; InterlockedIncrement(&s_new_pace); }
+    if (!pace || (s[4] < s[0] * 1.3 && (mid > pace * 1.3 || mid < pace / 1.3))) { s_pace = mid; InterlockedIncrement(&s_new_pace); }
     else s_pace = pace + (mid - pace) * .125;
 }
 
@@ -172,7 +172,10 @@ static double draw_time(uint32_t queue) { return s_shown + (waiting(queue) + s_b
 
 void func_004624B8(ppu_context* ctx)
 {
-    static const HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    static const HANDLE timer = [] {
+        HANDLE h = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        return h ? h : CreateWaitableTimerW(NULL, FALSE, NULL);
+    }();
     const uint32_t queue = (uint32_t)s_queue;
     if (timer && queue && s_steady && lair_in_play()) {
         const double need = s_simulate + s_build + TUNE("reserve", RESERVE) * .001 - s_screen_wait, end = now() + .1;

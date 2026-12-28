@@ -43,8 +43,8 @@ static SDL_JoystickID s_ids[8];
 
 static bool sdl_start(void)
 {
-    wchar_t p[MAX_PATH]; GetModuleFileNameW(NULL, p, MAX_PATH); wchar_t* s = wcsrchr(p, L'\\'); if (s) wcscpy(s + 1, L"SDL3.dll");
-    if (!LoadLibraryW(p) && !LoadLibraryW(L"SDL3.dll")) { fprintf(stderr, "[input] SDL3.dll is missing: XInput controllers only\n"); return false; }
+    wchar_t p[1024] = L""; const DWORD len = GetModuleFileNameW(NULL, p, 1024); wchar_t* s = len && len < 1014 ? wcsrchr(p, L'\\') : nullptr; if (s) wcscpy(s + 1, L"SDL3.dll");
+    if ((!s || !LoadLibraryW(p)) && !LoadLibraryW(L"SDL3.dll")) { fprintf(stderr, "[input] SDL3.dll is missing: XInput controllers only\n"); return false; }
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");      /* the focus is checked here */
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1");
@@ -192,7 +192,7 @@ static Raw keys_read(void)
      * on while it is still held, and the other button would then count as a new press. */
     static uint32_t esc; if (!down(VK_ESCAPE)) esc = 0; else if (!esc) esc = lair_in_play() ? H_MENU : H_B;
     r.b |= esc;
-    if (down(VK_MENU) && !alt_bound()) r.b = r.ui = 0;                           /* Alt+Tab and the like are for Windows */
+    if (down(VK_MENU) && !alt_bound()) { r.b = r.ui = 0; return r; }              /* Alt+Tab and the like are for Windows */
     r.lx = (float)(on(B_RIGHT) - on(B_LEFT)); r.ly = (float)(on(B_BACKWARD) - on(B_FORWARD));
     if (r.lx && r.ly) { r.lx *= .7071f; r.ly *= .7071f; }
     r.lt = r.b & H_LT ? 1.0f : 0.0f; r.rt = r.b & H_RT ? 1.0f : 0.0f;
@@ -261,6 +261,23 @@ static bool script_read(Raw* r)
 }
 #endif
 
+/* Under CPU contention a delayed job can hold up the whole frame, including
+ * the synthesizer. Follow focus on the input thread so a paused game gives
+ * the desktop its usual share again. Respect a launcher or user override. */
+static void foreground_priority(bool front)
+{
+    static bool raised;
+    static bool enabled = [] { const char* e = getenv("LAIR_FOREGROUND_BOOST"); return !e || e[0] != '0'; }();
+    if (!enabled || raised == front) return;
+    HANDLE process = GetCurrentProcess();
+    if (GetPriorityClass(process) != (raised ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS) ||
+        !SetPriorityClass(process, front ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS)) {
+        enabled = false;
+        return;
+    }
+    raised = front;
+}
+
 /* --------------------------------------------------------------------------------------- */
 static DWORD WINAPI input_thread(LPVOID)
 {
@@ -277,8 +294,9 @@ static DWORD WINAPI input_thread(LPVOID)
     for (;; Sleep(2)) {
         const uint64_t now = GetTickCount64();
         const bool capturing = InterlockedCompareExchange(&s_capture, 0, 0) != -1;
-        Raw now_r = {}; now_r.kind = kind; bool have = false;
+        Raw now_r = {}; now_r.kind = kind;
         const bool front = devices && focused();
+        foreground_priority(devices ? front : lair_host_focused());
         if (front != was_front) { was_front = front; if (front) sticky_shortcut_off(); else sticky_shortcut_back(); }
         if (front || (sdl && now >= plug)) {
             if (sdl) {
@@ -297,7 +315,7 @@ static DWORD WINAPI input_thread(LPVOID)
                 const bool pad_used = on[active] && touched(pads[active]), key_used = touched(k) || k.ui || dx || dy;
                 if (pad_used) kind = pads[active].kind; else if (key_used) kind = HK_KEYBOARD;
                 if (!gone && (touched(k) || k.ui)) lost = false;
-                if (on[active]) { now_r = pads[active]; have = true; }
+                if (on[active]) now_r = pads[active];
                 pad_finish(&now_r); capture_step(now_r.phys);
                 now_r.b |= k.b; now_r.ui |= k.ui; if (k.lx || k.ly) { now_r.lx = k.lx; now_r.ly = k.ly; }
                 if (k.lt) now_r.lt = 1; if (k.rt) now_r.rt = 1;

@@ -64,6 +64,11 @@ target_compile_definitions(ps3recomp_runtime PRIVATE RSX_DRAW_ENGINE_TEXTURE_CAC
 set_property(SOURCE "${PS3RECOMP_DIR}/runtime/spu/spu_channels.c" "${PS3RECOMP_DIR}/runtime/spu/spu_interp.c"
     TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY COMPILE_OPTIONS
     -march=${LAIR_X86_LEVEL} /clang:-ffp-contract=off /clang:-frounding-math)
+# Vectorize masked fragment instruction comparisons and constant loads at
+# the game's CPU target. Keep the texture hash on its existing target.
+set_property(SOURCE "${PS3RECOMP_DIR}/libs/video/rsx_fp_decompiler.c"
+    TARGET_DIRECTORY ps3recomp_runtime APPEND PROPERTY COMPILE_OPTIONS
+    -march=${LAIR_X86_LEVEL} /clang:-ffp-contract=off)
 
 # --- firmware import table ---------------------------------------------------
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -90,6 +95,13 @@ endif()
 file(GLOB PPU_SOURCES CONFIGURE_DEPENDS "${PPU_DIR}/*.cpp")
 add_library(lair_ppu OBJECT ${PPU_SOURCES})
 target_include_directories(lair_ppu PRIVATE ${LAIR_INCLUDES})
+# The lifted code emits shared range checks for stack frames and runs of
+# related accesses. Use the runtime's page flags for those checks, keeping
+# watched pages, SPU reservations and GCM registers on the slow path.
+option(LAIR_PPU_PAGE_VM "Use grouped page checks in lifted PPU code" ON)
+if(LAIR_PPU_PAGE_VM)
+    target_compile_definitions(lair_ppu PRIVATE PPU_INLINE_VM)
+endif()
 target_compile_options(lair_ppu PRIVATE /w /bigobj /Zc:tlsGuards- -march=${LAIR_X86_LEVEL} -fno-strict-aliasing
     /clang:-fwrapv /clang:-ffp-contract=off /clang:-fno-math-errno)
 

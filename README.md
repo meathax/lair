@@ -11,7 +11,7 @@ Graphics are drawn with Direct3D 12.
 
 **F1**, or both sticks pressed (L3+R3), opens PC SETTINGS. It is also in the options menu and the pause menu.
 
-In **Graphics**, **Sharpness** brings out fine detail in SDR. It defaults to 40%. Set it to 0% for the original picture.
+In **Graphics**, **Sharpness** brings out fine detail in SDR while protecting smoothed edges. It defaults to 40%. Set it to 0% to turn sharpening off.
 Changes take effect immediately. HDR uses its own output path.
 
 Press **A (Cross)** or **Enter** to skip a cinematic, even on the first viewing. An early press during mission movie

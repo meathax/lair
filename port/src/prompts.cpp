@@ -39,6 +39,7 @@ void func_0033F478(ppu_context* ctx)
 /* Takes the lit button with this picture out of a group. */
 static bool without(uint32_t group, const char* picture)
 {
+    if (!group) return false;
     uint32_t before = 0;
     for (uint32_t k = node_child(group); k; before = k, k = node_next(k))
         if (const uint32_t f = node_var(k, "imageFileName"); f && strstr(g_str(g_r32(f + 0xC)), picture)) { g_w32(before ? before + 8 : group + 0xC, node_next(k)); return true; }

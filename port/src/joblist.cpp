@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <intrin.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -21,10 +22,45 @@ static SRWLOCK s_lock = SRWLOCK_INIT;
  * object is drawn wrong for a frame then, instead of the game standing still. */
 extern "C" void (*g_lv2_usleep_pre)(ppu_context* ctx, uint64_t* usec);
 static thread_local bool s_waits; static thread_local uint32_t s_slot; static thread_local ULONGLONG s_since;
-static void waits(ppu_context*, uint64_t*)
+/* NextSynth fills one 256-sample block for each consumed ring index. At
+ * 60 polls per second it normally submits three or four blocks together.
+ * Poll twice as often to leave more room for a late job before the eight
+ * indices wrap. Keep the guest's own 240 Hz busy-job retry and all other
+ * sleeps intact. The sample cursor, not the poll, drives the callbacks. */
+static void synth_wait(uint64_t* usec)
 {
+    static const bool faster = [] {
+        const char* e = getenv("LAIR_SYNTH_POLL");
+        return !e || *e != '0';
+    }();
+    static const bool trace = [] {
+        const char* e = getenv("AUDIO_TIMING");
+        return e && *e && *e != '0';
+    }();
+    const bool retry = *usec == 4166;
+    if (faster && !retry) *usec = 8333;
+    if (!trace) return;
+    using clock = std::chrono::steady_clock;
+    static thread_local clock::time_point last;
+    static thread_local unsigned retries, polls;
+    const auto now = clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+    if (retry) ++retries;
+    ++polls;
+    if (polls == 1 || ms > 22 || (retries && !retry) || retries == 4 || polls % 1200 == 0)
+        fprintf(stderr, "[synth] poll %u, interval %.2f ms, retries %u, next sleep %llu us\n",
+                polls, polls > 1 ? ms : 0., retries, (unsigned long long)*usec);
+    if (!retry) retries = 0;
+    last = now;
+}
+static void waits(ppu_context* ctx, uint64_t* usec)
+{
+    if ((uint32_t)ctx->lr == 0x00753CB4 && (*usec == 16666 || *usec == 4166))
+        synth_wait(usec);
     if (!s_waits) return;
-    const uint32_t ring = g_r32(0xB532D0), list = g_r32(g_r32(0xB532CC) + 4), n = g_r32(ring), tail = g_r32(ring + 4); uint32_t slot = 0;
+    const uint32_t ring = g_r32(0xB532D0), q = g_r32(0xB532CC), list = q ? g_r32(q + 4) : 0;
+    if (!ring || !list) return;
+    const uint32_t n = g_r32(ring), tail = g_r32(ring + 4); uint32_t slot = 0;
     for (uint32_t i = 0; i < n && i < 0x200 && !slot; i++) { const uint32_t a = ring + 0x10020 + ((tail + i) & 0x1FF) * 0x80; if (!g_r32(a + 0x60)) slot = a; }
     const uint32_t count = g_r32(list + 0x10); const ULONGLONG now = GetTickCount64();
     const bool idle = count >> 16 == (count & 0xFFFF) && (g_r32(list + 0x14) & g_r32(list + 0x18) & g_r32(list + 0x1C)) == 0xFFFFFFFFu;

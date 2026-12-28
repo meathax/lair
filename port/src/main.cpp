@@ -95,12 +95,27 @@ static void title_defaults(void)
      * An idle drain then flushes the decoder's reference frames mid-sequence,
      * leaving the player waiting for a picture that can no longer be decoded. */
     lair_default_env("VDEC_IDLE_DRAIN_MS", "0");
+    /* The host mixer already has MMCSS priority. The guest producer polls
+     * every 16.7 ms and can't see a full wrap of its 42.7 ms ring. Protect
+     * the poll and its upstream workers during shader and loading jobs. */
+    lair_default_env("PPU_QOS_AUDIO", "syn_tick_timer_thread");
+    lair_default_env("PPU_QOS_INTERACTIVE", "DMXupdateThread,AUDdmxSinkUpdate");
+    /* NextSynth checks its previous SPURS job before filling the ring.
+     * The priority-1 job shares the Extra SPU with two priority-8 lists. */
+    lair_default_env("SPURS_QOS_AUDIO", "Extra:");
     /* The job manager polls its empty queues with the same line reads for as long as it is idle: that is not a hang. */
     lair_default_env("SPU_DMA_REPEAT_SECS", "1000000");
     /* Jobs are queued first and released by the queue's ready count once their buffers exist; a queue whose count is 0
      * must not run. And a job manager must start over after its SPU was idle, as on the console: one job leaks DMA tags. */
     lair_default_env("SPURS_IDLE_PROBE", "0");
     lair_default_env("SPURS_PM_RELOAD", "1");
+    /* VCRmulti posts batches of short jobs and immediately waits for
+     * results. Admit idle workers while the ready-count lock is held. */
+    lair_default_env("SPURS_DIRECT_READY", "1");
+    /* The render thread repeatedly reuses lines previously reserved by SPU
+     * jobs. Keep the writer lock, but skip scanning every SPU when none
+     * can still hold the line. */
+    lair_default_env("PS3RECOMP_SPU_LIVE_HOLDERS", "1");
     /* It maps its own memory for the RSX, one page at a time, when asking for a page's offset fails. */
     lair_default_env("GCM_A2O_AUTOMAP", "0");
     /* Its memory copies (streamed textures, the exposure image) are NV0039 on subchannel 1. */

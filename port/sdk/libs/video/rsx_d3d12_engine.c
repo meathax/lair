@@ -44,6 +44,7 @@
 #include <dxgi1_4.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,6 +112,7 @@ typedef struct {
     EngObjKind kind;
     u32 alias;                  /* OBJ_VIEW: the surface handle it views */
     u32 view_link;              /* surface: first view handle; view: next sibling */
+    u32 snap;                   /* OBJ_COLOR: colour snapshot handle (eng_color_snapshot) */
     u32 view_remap, view_format;
     DXGI_FORMAT fmt;
     u32 w, h, mips, faces;      /* host pixels                           */
@@ -325,33 +327,39 @@ typedef struct {
     u32 ib_off, index_count;
     u32 vs_cb_off, vs_cb_bytes;
     u32 ps_cb_off, ps_cb_bytes;
-    u32 tex[RSX_BE_MAX_TEXTURES];
-    int samp[RSX_BE_MAX_TEXTURES];
-    u32 vtex[RSX_BE_MAX_VERTEX_TEXTURES];
-    int vsamp[RSX_BE_MAX_VERTEX_TEXTURES];
+    /* Only draws bind textures. The other commands use that space for
+     * their payload, keeping it out of the pending-state copy per draw. */
+    union {
+        struct {
+            u32 tex[RSX_BE_MAX_TEXTURES];
+            u32 vtex[RSX_BE_MAX_VERTEX_TEXTURES];
+            int16_t samp[ENG_SRV_TABLE];    /* fragment, then vertex, in table order */
+        };
+        struct {
+            float clear_rgba[4];
+            u32   clear_flags;
+            float clear_depth;
+            u8    clear_stencil;
+            u32   clear_rect[4];
+            u32   resolve_dst, resolve_packed;
+            /* ENG_REC_UPLOAD footprint. ENG_REC_LEVEL_COPY also uses up_sub. */
+            u32   up_off, up_sub, up_w, up_h, up_pitch, up_z;
+        };
+    };
     float vp[4];
     u32   sc[4];
     u32   stencil_ref;
     float blend_color[4];   /* what the CONSTANT_* blend factors multiply by (eng_set_blend_color) */
     INT   depth_bias;    /* polygon offset (eng_set_depth_bias), in D3D12 units */
     float depth_slope;
-    float clear_rgba[4];
-    u32   clear_flags;
-    float clear_depth;
-    u8    clear_stencil;
-    u32   resolve_dst;
-    u32   resolve_packed;
     u32   vis;
     u32   vbuf;
     u32   draw_cls;      /* RSX_BE_DRAW_* (eng_draw_class): MSAA twins only for ordinary 3D draws */
-    u32   clear_rect[4];
-    /* ENG_REC_UPLOAD: stage offset, subresource and footprint. */
-    u32   up_off, up_sub, up_w, up_h, up_pitch;
-    u32   up_z;          /* the slice of a volume */
     /* DLSS / FSR object motion (rsx_dlss.cpp): a second draw into the motion target, its pixel constants here */
     u32   mv_cb_off;
     u8    mv;
 } EngRecord;
+_Static_assert(ENG_MAX_SAMPLERS - 1 <= INT16_MAX, "sampler slot must fit with -1 reserved");
 
 /* One UPLOAD-heap chunk, mapped for its whole life. What a submit stages is
  * a chain of them (see staging). */
@@ -480,6 +488,10 @@ static EngBlob s_blob[ENG_MAX_BLOBS]; static u32 s_blob_count;
 static EngSampler s_samp[ENG_MAX_SAMPLERS]; static u32 s_samp_count;
 #define ENG_SAMP_HASH 1024u              /* 2^10: the shift in eng_sampler_slot */
 static u16 s_samp_hash[ENG_SAMP_HASH];   /* sampler + 1 by its key; at most a quarter full */
+/* Samplers are immutable until device teardown. Keep the last lookup per
+ * texture unit, including the effective filtering for the current texture. */
+typedef struct { rsx_be_sampler_desc desc; int aniso; int slot_plus_one; } EngSamplerBind;
+static EngSamplerBind s_sampler_bind[ENG_SRV_TABLE];
 static u32 s_view_count;
 static u32 s_rec_count, s_dropped;   /* records in the batch being recorded (s_wb) */
 static EngRecord s_pending;
@@ -503,6 +515,7 @@ typedef struct {
     u64 fence;                         /* what the submit signals; known from the start */
     u32 seq;                           /* s_submit_seq while it was recorded */
     int wait;                          /* the walker waits for it (RSX_GPU_TIME) */
+    double first_record_ms;            /* RSX_SUBMIT_TRACE, published with this batch */
     EngSubmit* sub;
     volatile LONG pub;                 /* records handed to the encoder */
     volatile LONG closed;              /* and no more come: submit it */
@@ -515,6 +528,7 @@ static int s_enc_on;                   /* the encoder thread is in use */
 static DWORD s_enc_tid;
 static HANDLE s_enc_event;             /* its own fence waits */
 static u32 s_vs_cb_seq = ~0u, s_vs_cb_off, s_vs_cb_bytes;
+static u32 s_ps_cached_bytes;
 static u64 s_vis_count[ENG_VIS_SLOTS]; static u32 s_vis_next, s_vis_cur;
 static EngVisReport s_vis_pending[ENG_MAX_REPORTS]; static u32 s_vis_npending;
 static u32 s_q_vis[ENG_QUERIES_PER_SLOT];     /* vis counter per query of the list being encoded */
@@ -533,7 +547,8 @@ static u64 eng_q_count(u32 qv, u64 c)
     return c;
 }
 static u32 s_clear_argb;
-static u32 s_fallback_depth[16]; static u32 s_fallback_n;
+static u32 s_fallback_depth[32]; static u32 s_fallback_n;
+static u32 s_fallback_drop[32]; static u32 s_fallback_drop_n;
 static u32 s_present_center;                  /* last presented centre pixel, headless */
 static u32 s_stat_tex, s_stat_snap, s_stat_snap_reused, s_stat_buf, s_stat_rt;   /* created since the last RSX_OBJ_STATS line */
 
@@ -713,12 +728,16 @@ static int topo_class(rsx_topology t)   /* index into EngPipeline.pso */
     }
 }
 
+static D3D12_CPU_DESCRIPTOR_HANDLE cpu_slot(D3D12_CPU_DESCRIPTOR_HANDLE h, u32 step, u32 slot)
+{
+    h.ptr += (SIZE_T)slot * step;
+    return h;
+}
 static D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle(ID3D12DescriptorHeap* heap, u32 step, u32 slot)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     CALL(heap, GetCPUDescriptorHandleForHeapStart, &h);
-    h.ptr += (SIZE_T)slot * step;
-    return h;
+    return cpu_slot(h, step, slot);
 }
 static D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle(ID3D12DescriptorHeap* heap, u32 step, u32 slot)
 {
@@ -727,9 +746,12 @@ static D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle(ID3D12DescriptorHeap* heap, u32 st
     h.ptr += (UINT64)slot * step;
     return h;
 }
-static D3D12_CPU_DESCRIPTOR_HANDLE obj_srv(u32 handle) { return cpu_handle(s_srv_cpu, s_srv_step, handle ? handle - 1 : ENG_SRV_NULL); }
-static D3D12_CPU_DESCRIPTOR_HANDLE obj_rtv(u32 handle) { return cpu_handle(s_rtv_cpu, s_rtv_step, handle - 1); }
-static D3D12_CPU_DESCRIPTOR_HANDLE obj_dsv(u32 handle) { return cpu_handle(s_dsv_cpu, s_dsv_step, handle - 1); }
+/* These heaps live for the device's lifetime. Cache the starts, not the
+ * descriptors: a draw fills all its slots, even when most are null. */
+static D3D12_CPU_DESCRIPTOR_HANDLE s_srv_base, s_rtv_base, s_dsv_base, s_smp_base;
+static D3D12_CPU_DESCRIPTOR_HANDLE obj_srv(u32 handle) { return cpu_slot(s_srv_base, s_srv_step, handle ? handle - 1 : ENG_SRV_NULL); }
+static D3D12_CPU_DESCRIPTOR_HANDLE obj_rtv(u32 handle) { return cpu_slot(s_rtv_base, s_rtv_step, handle - 1); }
+static D3D12_CPU_DESCRIPTOR_HANDLE obj_dsv(u32 handle) { return cpu_slot(s_dsv_base, s_dsv_step, handle - 1); }
 /* The MSAA twins' views, at the same slots in heaps of their own. */
 static ID3D12DescriptorHeap* s_rtv_ms; static ID3D12DescriptorHeap* s_dsv_ms; static ID3D12DescriptorHeap* s_srv_ms;
 static D3D12_CPU_DESCRIPTOR_HANDLE obj_rtv_ms(u32 handle) { return cpu_handle(s_rtv_ms, s_rtv_step, handle - 1); }
@@ -1080,7 +1102,13 @@ static void fence_wait_at(u64 v, int line)
     }
 }
 #define fence_wait(v) fence_wait_at((v), __LINE__)
-static int fence_done(u64 v) { return !v || CALL0(s_fence, GetCompletedValue) >= v; }
+static int fence_done(u64 v)
+{
+    if (!v) return 1;
+    const u64 c = CALL0(s_fence, GetCompletedValue);
+    if (c == UINT64_MAX) { s_ready = 0; return 0; }
+    return c >= v;
+}
 /* A batch's fence value is fixed when it is opened, so that what is released
  * while it is recorded can wait for it: ENG_FENCE_STEP after the last one's.
  * The values between are the other signals' -- a flush inside a batch, a wait
@@ -1103,7 +1131,6 @@ typedef struct { u32 seq, frame, recs, queries, draws; int wait; double rec, enc
 typedef struct { u32 frame; int line; u64 fence; double t0, t1; } EngTrWait;
 static EngTrSub s_trs[256]; static EngTrWait s_trw[256]; static u32 s_trw_n;
 static double s_trf[16]; static u32 s_tr_frame;
-static double s_tr_first;                     /* the batch's first record */
 static double tr_now(void)
 {
     static double k; LARGE_INTEGER q;
@@ -1208,6 +1235,7 @@ static void eng_collect_retired(void)
     u32 k = 0;
     if (s_rec_count || !s_retired_count) return;
     const u64 done = CALL0(s_fence, GetCompletedValue);
+    if (done == UINT64_MAX) { s_ready = 0; return; }
     for (u32 i = 0; i < s_retired_count; i++) {
         const u32 h = s_retired[i];
         if (s_retired_fence[i] > done) { s_retired[k] = h; s_retired_fence[k] = s_retired_fence[i]; k++; continue; }
@@ -1255,6 +1283,7 @@ static void eng_obj_release(void* user, u32 handle)
         if (*link) { *link = o->view_link; s_view_count--; }
     } else {
         while (o->view_link) eng_obj_release(NULL, o->view_link);
+        if (o->snap) { u32 sn = o->snap; o->snap = 0; eng_obj_release(NULL, sn); }
     }
     if (s_retired_count < ENG_MAX_OBJECTS) {
         s_retired[s_retired_count] = handle;
@@ -1352,9 +1381,11 @@ static int eng_stage_pick(u32 need)
  * RSX_D3D12_STRICT_COPY=1 holds a device that relaxes the rule to it all the
  * same: a list with such a copy is failed as that runtime fails it, so that
  * a machine with the relaxation can show what one without it does.
- * RSX_D3D12_STAGE_ALIGN=<n> sets the stage's alignment (512; 256 was the
- * old one, which broke the rule). */
-static u32 s_stage_align = ENG_ALIGN;
+ * Buffer reservations need only constant-buffer alignment. Texture
+ * footprints keep their stricter alignment even after a buffer upload.
+ * RSX_D3D12_STAGE_ALIGN=<n> overrides both for the strict-copy test. */
+static u32 s_stage_align = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+static u32 s_texture_align = ENG_ALIGN;
 static int s_copy_relaxed = 1, s_copy_strict_test, s_list_bad_copy;
 static u32 s_bad_copies;
 
@@ -1368,50 +1399,57 @@ static void eng_check_copy(u64 offset, u32 row_pitch, const char* what)
                 what, (unsigned long long)offset, row_pitch);
 }
 
-static int eng_stage_reserve(u32 bytes, u32* out_off)
+/* Only the walker grows the chain. A forced submit can change s_wb. */
+static u8* eng_stage_grow(u32 bytes, u32* out_off)
 {
-    if (bytes > ENG_STAGE_MAX) return 0;
+    if (bytes > ENG_STAGE_MAX) return NULL;
     for (int tries = 0; tries < 2; tries++) {
-        EngStage* s = s_wb->chain_n ? &s_stage[s_wb->chain[s_wb->chain_n - 1]] : NULL;
-        const u32 start = s ? (s->used + s_stage_align - 1u) & ~(s_stage_align - 1u) : 0;
-        if (s && (u64)start + bytes <= s->cap) {
-            *out_off = s->base + start;
-            s->used = start + bytes;
-            return 1;
-        }
+        const LONG n = s_wb->chain_n;
+        EngStage* s = n ? &s_stage[s_wb->chain[n - 1]] : NULL;
         /* The chain's next chunk. */
         const u32 base = s ? s->base + s->cap : 0;
         int i = -1;
-        if ((u64)base + bytes <= ENG_STAGE_MAX && s_wb->chain_n < ENG_STAGE_POOL) i = eng_stage_pick(bytes);
+        if ((u64)base + bytes <= ENG_STAGE_MAX && n < ENG_STAGE_POOL) i = eng_stage_pick(bytes);
         if (i < 0) {
             /* More than a submit stages, or every chunk in flight: submit
              * and wait rather than drop the rest of the frame. */
-            if (!s_rec_count) return 0;
+            if (!s_rec_count) return NULL;
             eng_submit(0, 1);
             continue;
         }
         s = &s_stage[i];
         s->base = base; s->used = bytes; s->in_use = 2;
-        s_wb->chain[s_wb->chain_n] = i;
-        WriteRelease(&s_wb->chain_n, s_wb->chain_n + 1);   /* (the encoder may be looking) */
+        s_wb->chain[n] = i;
+        WriteRelease(&s_wb->chain_n, n + 1);   /* (the encoder may be looking) */
         *out_off = base;
-        return 1;
+        return s->mapped;
     }
-    return 0;
+    return NULL;
 }
 
-/* Where to write a reservation just made: it is in the chain's last chunk. */
-static u8* eng_stage_ptr(u32 off)
+/* Return both addresses together so the caller never has to look up the
+ * chunk again. Almost every reservation fits in the current chunk. */
+static __forceinline u8* eng_stage_reserve(u32 bytes, u32* out_off, u32 alignment)
 {
-    const EngStage* s = &s_stage[s_wb->chain[s_wb->chain_n - 1]];
-    return s->mapped + (off - s->base);
+    const LONG n = s_wb->chain_n;
+    if (n) {
+        EngStage* s = &s_stage[s_wb->chain[n - 1]];
+        const u32 start = (s->used + alignment - 1u) & ~(alignment - 1u);
+        if ((u64)start + bytes <= s->cap && bytes <= ENG_STAGE_MAX) {
+            *out_off = s->base + start;
+            s->used = start + bytes;
+            return s->mapped + start;
+        }
+    }
+    return eng_stage_grow(bytes, out_off);
 }
 
 static int eng_stage_copy(const void* src, u32 bytes, u32* out_off)
 {
     if (!bytes) { *out_off = 0; return 1; }
-    if (!eng_stage_reserve(bytes, out_off)) return 0;
-    memcpy(eng_stage_ptr(*out_off), src, bytes);
+    u8* dst = eng_stage_reserve(bytes, out_off, s_stage_align);
+    if (!dst) return 0;
+    memcpy(dst, src, bytes);
     return 1;
 }
 
@@ -1429,6 +1467,7 @@ static const EngStage* eng_stage_at(u32 off)
  * (The chain itself is emptied when the batch is opened again.) */
 static void eng_stage_submitted(u64 fence)
 {
+    s_ps_cached_bytes = 0;
     for (u32 k = 0; k < (u32)s_wb->chain_n; k++) {
         EngStage* s = &s_stage[s_wb->chain[k]];
         s->fence = fence; s->seq = s_submit_seq; s->in_use = fence ? 1 : 0;
@@ -1586,6 +1625,7 @@ static void eng_collect_retired_buffers(void)
 {
     if (s_rec_count || !s_buf_ret_n) return;
     const u64 done = CALL0(s_fence, GetCompletedValue);
+    if (done == UINT64_MAX) { s_ready = 0; return; }
     u32 keep = 0;
     for (u32 k = 0; k < s_buf_ret_n; k++) {
         const u32 i = s_buf_ret[k];
@@ -1942,20 +1982,22 @@ static ID3D12PipelineState* eng_helper_pso_over(ID3DBlob* vs, ID3DBlob* ps, DXGI
  * written once to <PS3RECOMP_DXBC_CACHE>/pipelines.bin as a canonical record
  * (the programs by their DXBC checksum, the description's values, a sample
  * count above one masked to one with a flag), and at start-up workers at the
- * lowest priority build every state the list names, in the order the list
- * met them, so that a draw that first needs one finds it built. A title
+ * lowest priority build states using the last session's programs, in the
+ * order the list met them, so a draw that first needs one finds it built. A title
  * ships the list its own play-throughs recorded; a player's sessions add
  * what they meet. The approach of UnleashedRecomp's precompiled pipelines
  * (recorded in development, built behind the boot logos, the user's options
  * masked out of the record), DXVK's state cache and RPCS3's pipeline cache.
  *
  * PS3RECOMP_PSO_LIST=0 neither records nor builds ahead; PS3RECOMP_PSO_PREWARM=0
- * records only. Neither runs with RSX_ASYNC_SHADERS=0 (the replays). */
+ * records only. PS3RECOMP_PSO_PREWARM=all prebuilds the entire list.
+ * PS3RECOMP_PSO_NATIVE=0 bypasses the local driver blobs in d3d12_native.
+ * RSX_ASYNC_SHADERS=0 (the replays) disables this cache altogether. */
 #define PSO_REC_WORDS 184
 #define PSO_REC_MSAA  1u           /* w[0]: the state is also built multisampled */
 #define PSO_TAB_SIZE  32768u       /* power of two */
 typedef struct { u32 w[PSO_REC_WORDS]; } EngPsoRec;
-typedef struct { u64 hash; EngPsoRec* rec; ID3D12PipelineState* pso; } EngPsoSlot;
+typedef struct { u64 hash; EngPsoRec* rec; ID3D12PipelineState* pso; int native; } EngPsoSlot;
 static const char kPsoMagic[8] = { 'R', 'S', 'X', 'P', 'S', 'O', 0, 1 };
 static EngPsoSlot* s_pso_tab;
 static u32 s_pso_n;
@@ -1964,9 +2006,13 @@ static FILE* s_pso_file;
 static EngPsoRec** s_pso_list;     /* the records as the file had them, in order */
 static u32 s_pso_list_n;
 static volatile LONG s_pso_next, s_pso_done, s_pso_built, s_pso_had, s_pso_missing, s_pso_quit;
-static HANDLE s_pso_threads[8];
-static u32 s_pso_nthreads;
+static volatile LONG64 s_pso_busy_until;
+static u32 s_pso_frame_records;
+static HANDLE s_pso_manager, s_pso_stop;
+static volatile LONG s_pso_warming;
+static char s_pso_dir[1024];
 static LARGE_INTEGER s_pso_t0;
+static SRWLOCK s_pso_recent_lock = SRWLOCK_INIT;
 
 /* A DXBC container's identity: the checksum in its header. */
 static int pso_dxbc_id(const void* code, SIZE_T n, u32* out)
@@ -2124,6 +2170,145 @@ static void pso_append(const EngPsoRec* r)
     if (fwrite(r->w, sizeof r->w, 1, s_pso_file) == 1) fflush(s_pso_file);
 }
 
+/* GetCachedBlob data belongs to one machine and driver. Keep it separate
+ * from the portable list and DXBC. Eight ways per set bound disk use to
+ * 2,048 files of up to 256 KiB each, plus headers. Probe the original
+ * direct-mapped slot first, so existing caches remain usable.
+ * The shader IDs are part of the descriptor, and the root signature is
+ * part of the device identity. Only the non-identity flags (w[0]) differ
+ * between a record and its stored key. */
+#define PSO_NATIVE_MAX (256u * 1024u)
+#define PSO_NATIVE_WAYS 8u
+typedef struct {
+    u64 version, device, digest;
+    u32 bytes, state[PSO_REC_WORDS - 1u];
+} PsoNativeHeader;
+static u64 s_pso_device;
+static int s_native_on;
+static EngPsoSlot* s_native_queue[PSO_TAB_SIZE];
+static u32 s_native_n;
+static volatile LONG s_native_hits, s_native_rejected;
+
+static void pso_native_path(char* path, u64 hash, u32 way)
+{
+    const u32 first = (u32)(hash ^ (hash >> 32)) & 2047u;
+    snprintf(path, 1100, "%s/d3d12_native/%03x.bin", s_pso_dir, first ^ (way * (2048u / PSO_NATIVE_WAYS)));
+}
+
+/* Only the manager writes these files, always filling the first hole.
+ * Repair the matching slot, or evict the oldest write in a full set.
+ * Hits never need to touch the timestamps. */
+static void pso_native_destination(char* path, const EngPsoSlot* s)
+{
+    FILETIME oldest = {0};
+    u32 victim = 0;
+    for (u32 way = 0; way < PSO_NATIVE_WAYS; way++) {
+        pso_native_path(path, s->hash, way);
+        WIN32_FILE_ATTRIBUTE_DATA attr;
+        if (!GetFileAttributesExA(path, GetFileExInfoStandard, &attr)) return;
+        FILE* f = fopen(path, "rb");
+        if (!f) return;
+        PsoNativeHeader h;
+        const int replace = fread(&h, sizeof h, 1, f) != 1 || h.version != 1 || h.device != s_pso_device ||
+                            !memcmp(h.state, s->rec->w + 1, sizeof h.state);
+        fclose(f);
+        if (replace) return;
+        if (!way || CompareFileTime(&attr.ftLastWriteTime, &oldest) < 0) {
+            oldest = attr.ftLastWriteTime;
+            victim = way;
+        }
+    }
+    pso_native_path(path, s->hash, victim);
+}
+
+/* Time only demand misses. The background catalogue and draws using a
+ * published state need no extra clock reads. */
+static double pso_clock_ms(void)
+{
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)frequency.QuadPart;
+}
+
+static HRESULT pso_driver_create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, const EngPsoRec* rec,
+                                 ID3D12PipelineState** out, int* hit, int cached_only, double* driver_start)
+{
+    *hit = 0;
+    if (s_native_on && rec) {
+        const u64 hash = pso_hash(rec);
+        for (u32 way = 0; way < PSO_NATIVE_WAYS; way++) {
+            char path[1100]; pso_native_path(path, hash, way);
+            FILE* f = fopen(path, "rb");
+            if (!f) break;
+            PsoNativeHeader h;
+            void* data = NULL;
+            if (fread(&h, sizeof h, 1, f) == 1 && h.version == 1 && h.device == s_pso_device &&
+                h.bytes && h.bytes <= PSO_NATIVE_MAX && !memcmp(h.state, rec->w + 1, sizeof h.state)) {
+                data = malloc(h.bytes);
+                if (data && (fread(data, 1, h.bytes, f) != h.bytes || fgetc(f) != EOF ||
+                             fnv1a64(data, h.bytes, hash) != h.digest)) {
+                    free(data); data = NULL;
+                }
+            }
+            fclose(f);
+            if (data) {
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC cached = *pd;
+                cached.CachedPSO.pCachedBlob = data;
+                cached.CachedPSO.CachedBlobSizeInBytes = h.bytes;
+                if (driver_start) *driver_start = pso_clock_ms();
+                const HRESULT hr = CALL(s_dev, CreateGraphicsPipelineState, &cached, &IID_ID3D12PipelineState, (void**)out);
+                free(data);
+                if (SUCCEEDED(hr)) { *hit = 1; InterlockedIncrement(&s_native_hits); return hr; }
+                /* The driver is the final authority on its opaque format. */
+                InterlockedIncrement(&s_native_rejected);
+                break;
+            }
+        }
+    }
+    if (cached_only) return E_FAIL;
+    /* On rejection the driver time includes both attempts. */
+    if (driver_start && !*driver_start) *driver_start = pso_clock_ms();
+    return CALL(s_dev, CreateGraphicsPipelineState, pd, &IID_ID3D12PipelineState, (void**)out);
+}
+
+/* Queue only states the title actually asked for. Slots, their state objects
+ * and the descriptor words after w[0] live until the manager has joined. */
+static void pso_native_request(EngPsoSlot* s)
+{
+    if (!s_native_on || !s) return;
+    AcquireSRWLockExclusive(&s_pso_recent_lock);
+    if (!s->native) { s->native = 1; s_native_queue[s_native_n++] = s; }
+    ReleaseSRWLockExclusive(&s_pso_recent_lock);
+}
+
+static void pso_native_save(u32* saved)
+{
+    AcquireSRWLockShared(&s_pso_recent_lock);
+    const u32 n = s_native_n;
+    ReleaseSRWLockShared(&s_pso_recent_lock);
+    while (*saved < n && !s_pso_quit) {
+        EngPsoSlot* s = s_native_queue[(*saved)++];
+        ID3DBlob* b = NULL;
+        if (FAILED(CALL(s->pso, GetCachedBlob, &b)) || !b) continue;
+        const SIZE_T size = CALL0(b, GetBufferSize);
+        if (size && size <= PSO_NATIVE_MAX) {
+            const void* data = CALL0(b, GetBufferPointer);
+            PsoNativeHeader h = { 1, s_pso_device, fnv1a64(data, (u32)size, s->hash), (u32)size };
+            memcpy(h.state, s->rec->w + 1, sizeof h.state);
+            char path[1100], tmp[1152]; pso_native_destination(path, s);
+            snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, GetCurrentProcessId());
+            FILE* f = fopen(tmp, "wb");
+            if (f) {
+                int complete = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(data, 1, size, f) == size;
+                if (fclose(f) || !complete || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
+                    remove(tmp);
+            }
+        }
+        RELEASE(b);
+    }
+}
+
 /* CreateGraphicsPipelineState for a guest pipeline, through the list: a state
  * built ahead is handed out (a reference of its own), and a new one is built
  * and recorded. */
@@ -2135,11 +2320,25 @@ static HRESULT eng_create_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, ID3D
         AcquireSRWLockShared(&s_pso_lock);
         EngPsoSlot* s = pso_slot(&r, pso_hash(&r));
         ID3D12PipelineState* got = s && s->rec ? s->pso : NULL;
-        if (got) CALL0(got, AddRef);
+        if (got) { CALL0(got, AddRef); pso_native_request(s); }
         ReleaseSRWLockShared(&s_pso_lock);
         if (got) { *out = got; return S_OK; }
     }
-    const HRESULT hr = CALL(s_dev, CreateGraphicsPipelineState, pd, &IID_ID3D12PipelineState, (void**)out);
+    int hit;
+    const double start = pso_clock_ms();
+    double driver = 0.0;
+    const HRESULT hr = pso_driver_create(pd, listed ? &r : NULL, out, &hit, 0, &driver);
+    const double end = pso_clock_ms();
+    if (end - start >= 20.0) {
+        extern uint32_t g_rsx_engine_frame;
+        const int keyed = listed || pso_encode(pd, &r);
+        fprintf(stderr, "[pso-slow] frame %u thread %lu state %016llx vs %08x ps %08x samples %u: "
+                        "native %s %.1f ms, driver %.1f ms (hr %08lx)\n",
+                g_rsx_engine_frame, GetCurrentThreadId(), keyed ? (unsigned long long)pso_hash(&r) : 0ull,
+                keyed ? r.w[1] : 0u, keyed ? r.w[5] : 0u, pd->SampleDesc.Count,
+                hit ? "hit" : listed && s_native_on ? "miss" : "off",
+                driver - start, end - driver, (unsigned long)hr);
+    }
     if (!listed || FAILED(hr)) return hr;
     /* The state as built, so that the same description is not built twice,
      * then the canonical record: a multisampled build is listed as its
@@ -2147,7 +2346,8 @@ static HRESULT eng_create_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, ID3D
     AcquireSRWLockExclusive(&s_pso_lock);
     int added;
     EngPsoSlot* s = pso_put(&r, &added);
-    if (s && !s->pso) { s->pso = *out; CALL0(*out, AddRef); }
+    if (s && !s->pso) { s->pso = *out; s->native = hit; CALL0(*out, AddRef); }
+    pso_native_request(s);
     if (pd->SampleDesc.Count > 1) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC one = *pd;
         one.SampleDesc.Count = 1; one.SampleDesc.Quality = 0; one.RasterizerState.MultisampleEnable = FALSE;
@@ -2167,10 +2367,32 @@ static HRESULT eng_create_pso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, ID3D
 
 /* The programs the list names, by checksum: the bytecode cache's files (read
  * on first use) and the engine's own snapshot-copy shader. */
-typedef struct { u32 id[4]; char* path; ID3DBlob* blob; } PsoProg;
+typedef struct PsoProg {
+    u32 id[4];
+    u32 history;
+    char* path;
+    ID3DBlob* blob;
+    SRWLOCK lock;
+    struct PsoProg* next;
+} PsoProg;
 static PsoProg* s_pso_prog;
 static u32 s_pso_prog_n;
-static SRWLOCK s_pso_prog_lock = SRWLOCK_INIT;
+#define PSO_PROG_BUCKETS 4096u
+static PsoProg* s_pso_prog_heads[PSO_PROG_BUCKETS];
+
+/* The scan can move the array. Link it only once it is final, before any
+ * workers start. Reverse insertion keeps the first file for duplicate IDs. */
+static void pso_programs_index(void)
+{
+    memset(s_pso_prog_heads, 0, sizeof s_pso_prog_heads);
+    for (u32 i = s_pso_prog_n; i; i--) {
+        PsoProg* p = &s_pso_prog[i - 1u];
+        const u32 bucket = p->id[0] & (PSO_PROG_BUCKETS - 1u);
+        InitializeSRWLock(&p->lock);
+        p->next = s_pso_prog_heads[bucket];
+        s_pso_prog_heads[bucket] = p;
+    }
+}
 
 /* Prewarm and on-demand creation share the disk cache. An interrupted
  * write can leave a valid checksum header followed by a partial program.
@@ -2193,22 +2415,140 @@ static ID3DBlob* eng_read_dxbc(const char* path, const u32* expected_id)
     return blob;
 }
 
+static PsoProg* pso_program_find(const u32* id)
+{
+    const u32 bucket = id[0] & (PSO_PROG_BUCKETS - 1u);
+    for (PsoProg* p = s_pso_prog_heads[bucket]; p; p = p->next) {
+        if (!memcmp(p->id, id, 16)) return p;
+    }
+    return NULL;
+}
+
 static ID3DBlob* pso_program(const u32* id)
 {
-    ID3DBlob* b = NULL;
-    AcquireSRWLockExclusive(&s_pso_prog_lock);
-    for (u32 i = 0; i < s_pso_prog_n; i++) {
-        PsoProg* p = &s_pso_prog[i];
-        if (memcmp(p->id, id, 16)) continue;
-        if (!p->blob && p->path) {
-            p->blob = eng_read_dxbc(p->path, id);
-            free(p->path); p->path = NULL;
-        }
-        b = p->blob;
-        break;
+    PsoProg* p = pso_program_find(id);
+    if (!p) return NULL;
+    /* Only requests for this program need to wait for its first read. */
+    AcquireSRWLockExclusive(&p->lock);
+    if (!p->blob && p->path) {
+        p->blob = eng_read_dxbc(p->path, id);
+        free(p->path); p->path = NULL;
     }
-    ReleaseSRWLockExclusive(&s_pso_prog_lock);
+    ID3DBlob* b = p->blob;
+    ReleaseSRWLockExclusive(&p->lock);
     return b;
+}
+
+/* A cache spanning many scenes can contain thousands of programs. Keep a
+ * bounded list of programs actually requested, not speculative builds.
+ * The filename is reconstructed from a stage and key, never taken from
+ * disk. A hint only schedules work: eng_read_dxbc still validates the ID
+ * and a corrupt or missing file leaves the ordinary load path in charge. */
+#define PSO_RECENT_MAX 2048u
+/* One bit per launch, newest first. Older files left this word zero. */
+#define PSO_HISTORY_MASK 7u
+typedef struct { u32 id[4]; u64 key; u32 stage, history; } PsoRecent;
+static const char kPsoRecentMagic[8] = { 'R','S','X','R','E','C',0,1 };
+static PsoRecent s_pso_recent[PSO_RECENT_MAX];
+static u32 s_pso_recent_n;
+static PsoRecent s_pso_prior[PSO_RECENT_MAX];
+static u32 s_pso_prior_n;
+static volatile LONG s_pso_recent_ready;
+
+/* The recent rows and program array have matching indices. The manager
+ * publishes them only after the last possible realloc. Reuse validated
+ * DXBC without waiting for a prewarm worker to finish a disk read. */
+static ID3DBlob* pso_recent_blob(const char* dir, int stage, u64 key)
+{
+    const LONG n = ReadAcquire(&s_pso_recent_ready);
+    if (!n || strcmp(dir, s_pso_dir)) return NULL;
+    for (LONG i = 0; i < n; i++) {
+        if (s_pso_prior[i].key != key || s_pso_prior[i].stage != (u32)stage) continue;
+        PsoProg* p = &s_pso_prog[i];
+        if (!TryAcquireSRWLockShared(&p->lock)) return NULL;
+        ID3DBlob* blob = p->blob;
+        if (blob) CALL0(blob, AddRef);
+        ReleaseSRWLockShared(&p->lock);
+        return blob;
+    }
+    return NULL;
+}
+
+static void pso_note_program(ID3DBlob* b, int stage, u64 key)
+{
+    if (!s_pso_manager || !b) return;
+    PsoRecent r = {0};
+    if (!pso_dxbc_id(CALL0(b, GetBufferPointer), CALL0(b, GetBufferSize), r.id)) return;
+    r.key = key; r.stage = (u32)stage;
+    AcquireSRWLockExclusive(&s_pso_recent_lock);
+    if (s_pso_recent_n < PSO_RECENT_MAX) s_pso_recent[s_pso_recent_n++] = r;
+    ReleaseSRWLockExclusive(&s_pso_recent_lock);
+}
+
+static int pso_recent_load(const char* dir)
+{
+    char path[1100], magic[8];
+    snprintf(path, sizeof path, "%s/pipelines.recent", dir);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, kPsoRecentMagic, 8)) {
+        s_pso_prog = (PsoProg*)calloc(PSO_RECENT_MAX, sizeof *s_pso_prog);
+        PsoRecent r;
+        for (u32 i = 0; s_pso_prog && i < PSO_RECENT_MAX && fread(&r, sizeof r, 1, f) == 1; i++) {
+            if (r.stage > 1 || r.history > PSO_HISTORY_MASK) continue;
+            if (!r.history) r.history = 1;
+            s_pso_prior[s_pso_prior_n++] = r;
+            snprintf(path, sizeof path, "%s/%s_%016llx.dxbc", dir,
+                     r.stage ? "fp" : "vp", (unsigned long long)r.key);
+            PsoProg* p = &s_pso_prog[s_pso_prog_n++];
+            memcpy(p->id, r.id, sizeof r.id);
+            p->history = r.history;
+            p->path = _strdup(path);
+        }
+    }
+    fclose(f);
+    return s_pso_prog_n != 0;
+}
+
+static void pso_recent_save(const char* dir, u32* saved)
+{
+    /* Published entries never change. Don't hold up a shader load for I/O. */
+    AcquireSRWLockShared(&s_pso_recent_lock);
+    const u32 n = s_pso_recent_n;
+    ReleaseSRWLockShared(&s_pso_recent_lock);
+    if (n == *saved || n < 16) return;   /* keep the prior scene through boot */
+    /* Rebuild from the immutable startup snapshot, so repeated checkpoints
+     * never age out a scene during one run. Current requests have first
+     * claim on space. Use the same checksum index as the prewarm workers. */
+    PsoRecent merged[PSO_RECENT_MAX];
+    u8 seen[PSO_RECENT_MAX] = {0};
+    u32 count = 0;
+    for (u32 i = 0; i < n; i++) {
+        PsoRecent r = s_pso_recent[i];
+        r.history = 1;
+        PsoProg* p = s_pso_prior_n ? pso_program_find(r.id) : NULL;
+        if (p && (u32)(p - s_pso_prog) < s_pso_prior_n) {
+            const u32 j = (u32)(p - s_pso_prog);
+            seen[j] = 1;
+            r.history |= (p->history << 1) & PSO_HISTORY_MASK;
+        }
+        merged[count++] = r;
+    }
+    for (u32 i = 0; i < s_pso_prior_n && count < PSO_RECENT_MAX; i++) {
+        PsoRecent r = s_pso_prior[i];
+        r.history = (r.history << 1) & PSO_HISTORY_MASK;
+        if (r.history && !seen[i]) merged[count++] = r;
+    }
+    char path[1100], tmp[1152];
+    snprintf(path, sizeof path, "%s/pipelines.recent", dir);
+    snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, GetCurrentProcessId());
+    FILE* f = fopen(tmp, "wb");
+    if (!f) return;
+    int complete = fwrite(kPsoRecentMagic, 1, 8, f) == 8 &&
+                   fwrite(merged, sizeof *merged, count, f) == count;
+    if (fclose(f) || !complete || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
+        remove(tmp);
+    else *saved = n;
 }
 
 static void pso_programs_scan(const char* dir)
@@ -2218,7 +2558,7 @@ static void pso_programs_scan(const char* dir)
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
     u32 cap = 0;
-    for (BOOL more = h != INVALID_HANDLE_VALUE; more; more = FindNextFileA(h, &fd)) {
+    for (BOOL more = h != INVALID_HANDLE_VALUE; more && !s_pso_quit; more = FindNextFileA(h, &fd)) {
         char path[1024];
         snprintf(path, sizeof path, "%s/%s", dir, fd.cFileName);
         u8 head[20];
@@ -2238,6 +2578,10 @@ static void pso_programs_scan(const char* dir)
         memcpy(p->id, id, 16); p->path = _strdup(path); p->blob = NULL;
     }
     if (h != INVALID_HANDLE_VALUE) FindClose(h);
+}
+
+static void pso_snapshot_program(void)
+{
     /* The engine's own program (eng_copy_pso_build's), compiled at start-up. */
     u32 id[4];
     if (!s_snap_copy_ps ||
@@ -2247,12 +2591,13 @@ static void pso_programs_scan(const char* dir)
     if (!np) return;
     s_pso_prog = np;
     PsoProg* p = &s_pso_prog[s_pso_prog_n++];
+    p->history = PSO_HISTORY_MASK;
     memcpy(p->id, id, 16); p->path = NULL; p->blob = s_snap_copy_ps; CALL0(s_snap_copy_ps, AddRef);
 }
 
 /* Build one listed state (and its multisampled form when the player has
  * MSAA on) unless something built it first. */
-static void pso_build(const EngPsoRec* rec)
+static void pso_build(const EngPsoRec* rec, int cached_only)
 {
     ID3DBlob* vs = pso_program(rec->w + 1);
     ID3DBlob* ps = pso_program(rec->w + 5);
@@ -2266,7 +2611,12 @@ static void pso_build(const EngPsoRec* rec)
              * first frame, after these builds have begun. */
             const int m = rsx_aa_mode();
             const u32 n = (m == 2 || m == 4 || m == 8) ? (u32)m : 1u;
-            if (!(rec->w[0] & PSO_REC_MSAA) || n <= 1) break;
+            if (n <= 1) break;
+            /* Demand creation can add this flag while prewarming. */
+            AcquireSRWLockShared(&s_pso_lock);
+            const u32 flags = rec->w[0];
+            ReleaseSRWLockShared(&s_pso_lock);
+            if (!(flags & PSO_REC_MSAA)) break;
             pd.SampleDesc.Count = n; pd.SampleDesc.Quality = 0; pd.RasterizerState.MultisampleEnable = TRUE;
         }
         EngPsoRec r;
@@ -2277,37 +2627,124 @@ static void pso_build(const EngPsoRec* rec)
         ReleaseSRWLockShared(&s_pso_lock);
         if (have) { InterlockedIncrement(&s_pso_had); continue; }
         ID3D12PipelineState* pso = NULL;
-        if (FAILED(CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)&pso))) continue;
+        int hit;
+        if (FAILED(pso_driver_create(&pd, &r, &pso, &hit, cached_only, NULL))) continue;
         AcquireSRWLockExclusive(&s_pso_lock);
         int added;
         s = pso_put(&r, &added);
-        if (s && !s->pso) { s->pso = pso; pso = NULL; InterlockedIncrement(&s_pso_built); }
+        if (s && !s->pso) { s->pso = pso; s->native = hit; pso = NULL; InterlockedIncrement(&s_pso_built); }
         ReleaseSRWLockExclusive(&s_pso_lock);
         RELEASE(pso);   /* another thread's build won */
     }
+}
+
+/* Only pair shaders that were actually present together. Within the
+ * latest scene, prioritize pairs seen across launches. For older scenes
+ * reuse native blobs only, avoiding speculative cold driver builds. */
+static u32 s_pso_cached_only_from;
+static void pso_recent_select(void)
+{
+    u32 frequent = 0, current = 0, n = 0;
+    for (u32 i = 0; i < s_pso_list_n; i++) {
+        EngPsoRec* r = s_pso_list[i];
+        PsoProg* vs = pso_program_find(r->w + 1);
+        PsoProg* ps = pso_program_find(r->w + 5);
+        if (!vs || !ps) continue;
+        const u32 both = vs->history & ps->history;
+        if (both & 1u) {
+            if (current < n) s_pso_list[n] = s_pso_list[current];
+            if (both > 1u) {
+                if (frequent < current) s_pso_list[current] = s_pso_list[frequent];
+                s_pso_list[frequent++] = r;
+            } else s_pso_list[current] = r;
+            current++;
+            n++;
+        } else if (both && s_native_on) s_pso_list[n++] = r;
+    }
+    s_pso_cached_only_from = current;
+    s_pso_list_n = n;
 }
 
 int rsx_draw_engine_builds_open(void);   /* rsx_draw_engine.c */
 void rsx_use_every_core(void);           /* rsx_draw_engine.c */
 static DWORD WINAPI pso_prewarm_worker(LPVOID arg)
 {
-    (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     rsx_use_every_core();
     for (;;) {
         /* What a scene on the screen is waiting for goes first: the driver builds a few at a time, whoever asks. */
         while (!s_pso_quit && rsx_draw_engine_builds_open()) Sleep(4);
-        if (s_pso_quit) break;
+        if (s_pso_quit || ReadAcquire(&s_pso_next) >= (LONG)s_pso_list_n) break;
+        /* Thread priority alone doesn't stop background builds contending
+         * inside the driver. Keep one worker going during heavy frames and
+         * let the others catch up on menus, movies and loading screens. */
+        if (arg && GetTickCount64() < (ULONGLONG)InterlockedCompareExchange64(&s_pso_busy_until, 0, 0)) {
+            Sleep(20);
+            continue;
+        }
         const LONG i = InterlockedIncrement(&s_pso_next) - 1;
         if (i >= (LONG)s_pso_list_n) break;
-        pso_build(s_pso_list[i]);
+        pso_build(s_pso_list[i], (u32)i >= s_pso_cached_only_from);
         if (InterlockedIncrement(&s_pso_done) == (LONG)s_pso_list_n) {
             LARGE_INTEGER t1, f; QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&f);
             fprintf(stderr, "[rsx engine/d3d12] pipeline list: %ld states built ahead in %.1f s (%ld were built already, "
-                            "%ld entries named a program the cache does not have)\n",
+                            "%ld entries named a program the cache does not have, %ld native hits, %ld rejected)\n",
                     (long)s_pso_built, (double)(t1.QuadPart - s_pso_t0.QuadPart) / (double)f.QuadPart,
-                    (long)s_pso_had, (long)s_pso_missing);
+                    (long)s_pso_had, (long)s_pso_missing, (long)s_native_hits, (long)s_native_rejected);
         }
+    }
+    return 0;
+}
+
+/* Keep directory enumeration, file reads, driver work and hint writes off
+ * the device startup path. Only this thread changes the prewarm work list.
+ * Table entries stay valid until this thread and all its workers join. */
+static DWORD WINAPI pso_manager(LPVOID arg)
+{
+    const int all = arg != NULL;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    HANDLE threads[8];
+    u32 count = 0, saved = 0, native_saved = 0;
+    if (s_pso_list_n) {
+        const u32 total = s_pso_list_n;
+        const int recent = !all && pso_recent_load(s_pso_dir);
+        if (!recent) pso_programs_scan(s_pso_dir);
+        pso_snapshot_program();
+        pso_programs_index();
+        s_pso_cached_only_from = total;
+        if (recent) {
+            WriteRelease(&s_pso_recent_ready, (LONG)s_pso_prior_n);
+            pso_recent_select();
+        } else if (!all && total > 512u) {
+            /* First start with an existing catalogue: prebuild the boot
+             * sequence without feeding every scene into the driver. */
+            s_pso_list_n = 512u;
+        }
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        u32 n = si.dwNumberOfProcessors * 2u / 3u;
+        if (n < 1) n = 1;
+        const u32 limit = all ? 8 : recent ? 4 : 2;
+        if (n > limit) n = limit;
+        for (u32 t = 0; t < n && t < s_pso_list_n && !s_pso_quit; t++) {
+            HANDLE th = CreateThread(NULL, 1u << 20, pso_prewarm_worker, (void*)(uintptr_t)count,
+                                     STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            if (!th) break;
+            SetThreadDescription(th, L"rsx pipeline prewarm");
+            threads[count++] = th;
+        }
+        fprintf(stderr, "[rsx engine/d3d12] pipeline list: %u of %u states to build ahead on %u threads (%u programs, %s)\n",
+                s_pso_list_n, total, count, s_pso_prog_n, recent ? "recent" : "scan");
+    }
+    for (;;) {
+        if (count && (s_pso_quit || WaitForMultipleObjects(count, threads, TRUE, 0) == WAIT_OBJECT_0)) {
+            for (u32 i = 0; i < count; i++) { WaitForSingleObject(threads[i], INFINITE); CloseHandle(threads[i]); }
+            count = 0;
+        }
+        if (!count) WriteRelease(&s_pso_warming, 0);
+        pso_recent_save(s_pso_dir, &saved);
+        pso_native_save(&native_saved);
+        if (s_pso_quit && !count) break;
+        WaitForSingleObject(s_pso_stop, 1000);
     }
     return 0;
 }
@@ -2372,35 +2809,50 @@ static void eng_pso_list_init(void)
         fwrite(head, 1, sizeof head, s_pso_file); fflush(s_pso_file);
     }
     const char* pw = getenv("PS3RECOMP_PSO_PREWARM");
-    if (!s_pso_list_n || (pw && pw[0] == '0')) return;
-    pso_programs_scan(dir);
-    SYSTEM_INFO si; GetSystemInfo(&si);
-    u32 n = si.dwNumberOfProcessors * 2u / 3u;
-    if (n < 1) n = 1;
-    if (n > 8) n = 8;
-    QueryPerformanceCounter(&s_pso_t0);
-    for (u32 t = 0; t < n; t++) {
-        HANDLE th = CreateThread(NULL, 1u << 20, pso_prewarm_worker, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-        if (!th) break;
-        SetThreadDescription(th, L"rsx pipeline prewarm");
-        s_pso_threads[s_pso_nthreads++] = th;
+    if ((pw && pw[0] == '0') || strlen(dir) >= sizeof s_pso_dir) return;
+    memcpy(s_pso_dir, dir, strlen(dir) + 1);
+    s_pso_next = s_pso_done = s_pso_built = s_pso_had = s_pso_missing = s_pso_quit = 0;
+    s_pso_busy_until = s_pso_frame_records = 0;
+    s_pso_recent_n = s_pso_prior_n = 0;
+    s_pso_stop = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!s_pso_stop) return;
+    const char* native = getenv("PS3RECOMP_PSO_NATIVE");
+    D3D12_FEATURE_DATA_SHADER_CACHE sc = {0};
+    s_native_n = 0;
+    s_native_hits = s_native_rejected = 0;
+    s_native_on = s_pso_device && !(native && native[0] == '0') &&
+        SUCCEEDED(CALL(s_dev, CheckFeatureSupport, D3D12_FEATURE_SHADER_CACHE, &sc, sizeof sc)) &&
+        (sc.SupportFlags & D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO);
+    if (s_native_on) {
+        char folder[1100];
+        snprintf(folder, sizeof folder, "%s/d3d12_native", s_pso_dir);
+        if (!CreateDirectoryA(folder, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) s_native_on = 0;
     }
-    fprintf(stderr, "[rsx engine/d3d12] pipeline list: %u states to build ahead on %u threads (%u programs in the cache)\n",
-            s_pso_list_n, s_pso_nthreads, s_pso_prog_n);
+    s_pso_warming = s_pso_list_n != 0;
+    QueryPerformanceCounter(&s_pso_t0);
+    s_pso_manager = CreateThread(NULL, 0, pso_manager, pw && !strcmp(pw, "all") ? s_pso_stop : NULL, 0, NULL);
+    if (s_pso_manager) SetThreadDescription(s_pso_manager, L"rsx pipeline index");
+    else { CloseHandle(s_pso_stop); s_pso_stop = NULL; s_pso_warming = 0; s_native_on = 0; }
 }
 
 /* The builds stopped and the table's references dropped (eng_shutdown). */
 static void eng_pso_list_shutdown(void)
 {
     InterlockedExchange(&s_pso_quit, 1);
-    for (u32 t = 0; t < s_pso_nthreads; t++) { WaitForSingleObject(s_pso_threads[t], INFINITE); CloseHandle(s_pso_threads[t]); }
-    s_pso_nthreads = 0;
+    if (s_pso_manager) {
+        SetEvent(s_pso_stop);
+        WaitForSingleObject(s_pso_manager, INFINITE);
+        CloseHandle(s_pso_manager); s_pso_manager = NULL;
+        CloseHandle(s_pso_stop); s_pso_stop = NULL;
+    }
+    WriteRelease(&s_pso_recent_ready, 0);
     if (s_pso_file) { fclose(s_pso_file); s_pso_file = NULL; }
     for (u32 i = 0; s_pso_tab && i < PSO_TAB_SIZE; i++) { RELEASE(s_pso_tab[i].pso); free(s_pso_tab[i].rec); }
     free(s_pso_tab); s_pso_tab = NULL; s_pso_n = 0;
     free(s_pso_list); s_pso_list = NULL; s_pso_list_n = 0;
     for (u32 i = 0; i < s_pso_prog_n; i++) { RELEASE(s_pso_prog[i].blob); free(s_pso_prog[i].path); }
     free(s_pso_prog); s_pso_prog = NULL; s_pso_prog_n = 0;
+    s_native_on = 0;
 }
 
 static int eng_make_root_signatures(void)
@@ -2428,6 +2880,7 @@ static int eng_make_root_signatures(void)
         fprintf(stderr, "[rsx engine/d3d12] root signature: %s\n", err ? (const char*)CALL0(err, GetBufferPointer) : "?");
         RELEASE(err); return -1;
     }
+    if (s_pso_device) s_pso_device = fnv1a64(CALL0(sig, GetBufferPointer), (u32)CALL0(sig, GetBufferSize), s_pso_device);
     HRESULT hr = CALL(s_dev, CreateRootSignature, 0, CALL0(sig, GetBufferPointer), CALL0(sig, GetBufferSize),
                       &IID_ID3D12RootSignature, (void**)&s_rootsig);
     RELEASE(sig);
@@ -2546,43 +2999,45 @@ static void eng_latency_ms(void)
 
 /* Whether the display has room for this frame. With vsync it sets the pace:
  * wait for it, but only while it keeps up. After a skipped frame, just look. */
+static int s_turn_late;
+static double s_turn_at[4]; static u32 s_turn_n;
 static int eng_present_turn(void)
 {
-    static int late;
     if (s_headless || !s_lat_wait) return 1;
     LARGE_INTEGER t0, t1, qf;
     QueryPerformanceCounter(&t0);
-    const int was = late;
-    late = WaitForSingleObject(s_lat_wait, s_vsync && !was ? s_lat_ms : 0) != WAIT_OBJECT_0;
-    if (late) s_presents_skipped++;
-    if (!s_vsync || s_lat_frames != 1) return !late;
+    const int was = s_turn_late;
+    s_turn_late = WaitForSingleObject(s_lat_wait, s_vsync && !was ? s_lat_ms : 0) != WAIT_OBJECT_0;
+    if (s_turn_late) s_presents_skipped++;
+    if (!s_vsync || s_lat_frames != 1) return !s_turn_late;
     /* Four turns within a second that took clearly more than a refresh: the
      * GPU or the compositor needs the second frame of the queue. Until the
      * next swap chain. The looks after a skipped frame belong to the same
      * stall: a long one still counts once. */
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&qf);
     const double now = (double)t1.QuadPart / (double)qf.QuadPart, took = (double)(t1.QuadPart - t0.QuadPart) / (double)qf.QuadPart;
-    static double at[4]; static u32 n;
-    if (late ? !was : took * (double)s_lat_hz > 1.3) {
-        at[n++ % 4] = now;
-        if (n >= 4 && now - at[n % 4] < 1.0) {
-            n = 0;
+    if (s_turn_late ? !was : took * (double)s_lat_hz > 1.3) {
+        s_turn_at[s_turn_n++ % 4] = now;
+        if (s_turn_n >= 4 && now - s_turn_at[s_turn_n % 4] < 1.0) {
+            s_turn_n = 0;
             s_lat_frames = 2;
             CALL(s_swap, SetMaximumFrameLatency, 2);
             eng_latency_ms();
             fprintf(stderr, "[RSX d3d12] the display misses its turns with one frame queued: two from here on\n");
         }
     }
-    return !late;
+    return !s_turn_late;
 }
 
 /* The swap chain over s_hwnd at s_win_w x s_win_h for s_display: flip
  * model, three buffers; tearing allowed whenever the system supports it
  * outside exclusive full screen, so v-sync can be switched off while
  * running. At start-up and again when the display settings change. */
+static void eng_swapchain_release(void);
 static int eng_swapchain_create(IDXGIFactory4* factory)
 {
     HRESULT hr;
+    s_turn_late = 0; s_turn_n = 0; memset(s_turn_at, 0, sizeof s_turn_at);
     /* RSX_HDR: scRGB FP16 on a display Windows has HDR on for. */
     s_hdr_on = 0;
     EngHdrDisplay hd = { 0, 0, 0.0f, 0.0f };
@@ -2633,6 +3088,7 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
         fprintf(stderr, "[rsx engine/d3d12] exclusive full screen refused (0x%08lX); borderless instead\n", (long)hr);
         s_display = DISP_BORDERLESS;
         sd.Flags &= ~(UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        if (s_present_skip) sd.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         {
             IDXGIFactory5* f5 = NULL; BOOL allow = FALSE;
             if (SUCCEEDED(CALL(factory, QueryInterface, &IID_IDXGIFactory5, (void**)&f5))) {
@@ -2658,7 +3114,9 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
         eng_latency_ms();
     }
     /* FSR_FG=1: AMD's frame generation swap chain in place of this one (not in exclusive full screen). */
-    if (s_display != DISP_FULLSCREEN && rsx_dlss_wrap_swapchain((void**)&s_swap, s_queue, s_win_w, s_win_h) < 0) return -1;
+    if (s_display != DISP_FULLSCREEN && rsx_dlss_wrap_swapchain((void**)&s_swap, s_queue, s_win_w, s_win_h) < 0) {
+        eng_swapchain_release(); return -1;
+    }
     if (s_hdr_on) {
         UINT support = 0;
         const DXGI_COLOR_SPACE_TYPE cs = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
@@ -2672,10 +3130,12 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
                 s_hdr_srgb ? "sRGB" : "2.2", s_hdr_hue);
     }
     if (!s_backbuf_rtv_heap) s_backbuf_rtv_heap = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, 0);
-    if (!s_backbuf_rtv_heap) return -1;
+    if (!s_backbuf_rtv_heap) { eng_swapchain_release(); return -1; }
     s_rtv_step = CALL(s_dev, GetDescriptorHandleIncrementSize, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     for (u32 i = 0; i < 3; i++) {
-        if (FAILED(CALL(s_swap, GetBuffer, i, &IID_ID3D12Resource, (void**)&s_backbuf[i]))) return -1;
+        if (FAILED(CALL(s_swap, GetBuffer, i, &IID_ID3D12Resource, (void**)&s_backbuf[i]))) {
+            eng_swapchain_release(); return -1;
+        }
         CALL(s_dev, CreateRenderTargetView, s_backbuf[i], NULL, cpu_handle(s_backbuf_rtv_heap, s_rtv_step, i));
     }
     return 0;
@@ -2720,6 +3180,7 @@ static void eng_debug_drain(void)
 static int eng_init_device(u32 width, u32 height)
 {
     HRESULT hr;
+    s_pso_device = 0;
     if (getenv("D3D12_DBG")) {
         ID3D12Debug* dbg = NULL;
         if (SUCCEEDED(D3D12GetDebugInterface(&IID_ID3D12Debug, (void**)&dbg)) && dbg) {
@@ -2763,6 +3224,8 @@ static int eng_init_device(u32 width, u32 height)
                     /* (the driver's version: what a report about one vendor's picture needs first) */
                     LARGE_INTEGER drv; drv.QuadPart = 0;
                     if (FAILED(CALL(ad, CheckInterfaceSupport, &IID_IDXGIDevice, &drv))) drv.QuadPart = 0;
+                    const u32 adapter[] = { desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision };
+                    if (drv.QuadPart) s_pso_device = fnv1a64(adapter, sizeof adapter, (u64)drv.QuadPart);
                     fprintf(stderr, "[rsx engine/d3d12] adapter: %ls (%llu MB), driver %u.%u.%u.%u\n", desc.Description,
                             (unsigned long long)(desc.DedicatedVideoMemory >> 20),
                             (unsigned)HIWORD(drv.HighPart), (unsigned)LOWORD(drv.HighPart),
@@ -2786,10 +3249,10 @@ static int eng_init_device(u32 width, u32 height)
         const char* e = getenv("RSX_D3D12_STRICT_COPY");
         s_copy_strict_test = e && e[0] == '1';
         e = getenv("RSX_D3D12_STAGE_ALIGN");
-        if (e && atoi(e) >= 256 && !(atoi(e) & (atoi(e) - 1))) s_stage_align = (u32)atoi(e);
-        fprintf(stderr, "[rsx engine/d3d12] relaxed copy alignment: %s%s, stage alignment %u\n",
+        if (e && atoi(e) >= 256 && !(atoi(e) & (atoi(e) - 1))) s_stage_align = s_texture_align = (u32)atoi(e);
+        fprintf(stderr, "[rsx engine/d3d12] relaxed copy alignment: %s%s, stage alignment %u (textures %u)\n",
                 s_copy_relaxed ? "yes" : "no", s_copy_strict_test ? " (held to the strict rule: RSX_D3D12_STRICT_COPY)" : "",
-                s_stage_align);
+                s_stage_align, s_texture_align);
     }
     eng_where_init();
     D3D12_COMMAND_QUEUE_DESC qd = {0}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -2830,6 +3293,10 @@ static int eng_init_device(u32 width, u32 height)
     s_smp_cpu = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, ENG_MAX_SAMPLERS + 1, 0);
     s_srv_gpu = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ENG_FRAMES * ENG_SRV_PER_SLOT, 1);
     if (!s_srv_cpu || !s_rtv_cpu || !s_dsv_cpu || !s_smp_cpu || !s_srv_gpu) return -1;
+    CALL(s_srv_cpu, GetCPUDescriptorHandleForHeapStart, &s_srv_base);
+    CALL(s_rtv_cpu, GetCPUDescriptorHandleForHeapStart, &s_rtv_base);
+    CALL(s_dsv_cpu, GetCPUDescriptorHandleForHeapStart, &s_dsv_base);
+    CALL(s_smp_cpu, GetCPUDescriptorHandleForHeapStart, &s_smp_base);
     for (u32 i = 0; i < ENG_FRAMES; i++)
         if (!(s_smp_gpu[i] = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, ENG_SMP_PER_SLOT, 1))) return -1;
 
@@ -2839,7 +3306,7 @@ static int eng_init_device(u32 width, u32 height)
         sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         sd.MaxLOD = D3D12_FLOAT32_MAX; sd.MaxAnisotropy = 1;
-        CALL(s_dev, CreateSampler, &sd, cpu_handle(s_smp_cpu, s_smp_step, 0));
+        CALL(s_dev, CreateSampler, &sd, s_smp_base);
     }
     /* The null texture: 1x1 transparent black at CPU SRV slot ENG_SRV_NULL. */
     s_null_tex = make_texture(DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 1, D3D12_RESOURCE_FLAG_NONE, ENG_SHADER_READ, NULL);
@@ -2980,6 +3447,7 @@ static void eng_shutdown(void* user)
     for (u32 i = 0; i < s_blob_count; i++) RELEASE(s_blob[i].blob);
     s_blob_count = s_samp_count = s_view_count = s_rec_count = 0;
     memset(s_samp_hash, 0, sizeof s_samp_hash);
+    memset(s_sampler_bind, 0, sizeof s_sampler_bind);
     for (u32 i = 0; i < s_buf_count; i++) { if (s_buf_page[i]) s_buf[i] = NULL; else RELEASE(s_buf[i]); }
     memset(s_buf_page, 0, sizeof s_buf_page);
     for (u32 i = 0; i < VB_PAGES; i++) {
@@ -2993,7 +3461,7 @@ static void eng_shutdown(void* user)
     for (int i = 0; i < ENG_STAGE_POOL; i++) eng_stage_free(&s_stage[i]);
     for (int i = 0; i < ENG_BATCHES; i++) s_batch[i].chain_n = s_batch[i].copy_n = 0;
     for (int i = 0; i < ENG_MAX_SUBMITS; i++) { free(s_sub[i].q_vis); free(s_sub[i].reports); memset(&s_sub[i], 0, sizeof s_sub[i]); }
-    s_vs_cb_seq = ~0u; s_vis_npending = 0; s_fallback_n = 0;
+    s_vs_cb_seq = ~0u; s_ps_cached_bytes = 0; s_vis_npending = 0; s_fallback_n = s_fallback_drop_n = 0;
     for (u32 i = 0; i < s_snap_pool_n; i++) RELEASE(s_snap_pool[i].res);
     s_snap_pool_n = 0;
     eng_rt_pool_empty();
@@ -3025,9 +3493,8 @@ static void eng_upload_slice(u32 handle, u32 sub, u32 z, u32 w, u32 h, const voi
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
     const u32 pitch = (row_bytes + 255u) & ~255u;
     u32 off;
-    if (!eng_stage_reserve(pitch * rows, &off)) return;
-    /* The reserve may have submitted, so the pointer is taken after it. */
-    u8* dst = eng_stage_ptr(off);
+    u8* dst = eng_stage_reserve(pitch * rows, &off, s_texture_align);
+    if (!dst) return;
     if (pitch == row_bytes) memcpy(dst, src, (size_t)row_bytes * rows);
     else for (u32 y = 0; y < rows; y++) memcpy(dst + (size_t)y * pitch, (const u8*)src + (size_t)y * row_bytes, row_bytes);
     EngRecord* r = eng_rec_new();
@@ -3238,7 +3705,15 @@ static u32 eng_fallback_depth(u32 w, u32 h)
         for (h = 1; h < mh; h *= 2) {}
     }
     const u32 d = eng_depth_target_create_host(w, h, w, h);   /* w, h are host pixels here */
-    if (d) s_fallback_depth[full ? 0 : s_fallback_n++] = d;
+    if (d) {
+        if (full) {
+            if (s_fallback_depth[0] && s_fallback_drop_n < sizeof s_fallback_drop / sizeof s_fallback_drop[0])
+                s_fallback_drop[s_fallback_drop_n++] = s_fallback_depth[0];
+            s_fallback_depth[0] = d;
+        } else {
+            s_fallback_depth[s_fallback_n++] = d;
+        }
+    }
     return d;
 }
 
@@ -3250,12 +3725,14 @@ static u32 eng_color_snapshot(void* user, u32 surface)
     EngObj* t = eng_obj(surface);
     if (!t || !t->res) return 0;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return 0; }
-    static struct { u32 surface, snap; } pool[32]; static u32 npool;
-    u32 dst = 0, slot = npool;
-    for (u32 i = 0; i < npool; i++) if (pool[i].surface == surface) { slot = i; break; }
-    if (slot < npool) {
-        EngObj* d = eng_obj(pool[slot].snap);
-        if (d && d->res && d->w == t->w && d->h == t->h && d->fmt == t->fmt) dst = pool[slot].snap;
+    u32 dst = t->snap;
+    if (dst) {
+        EngObj* d = eng_obj(dst);
+        if (!d || !d->res || d->w != t->w || d->h != t->h || d->fmt != t->fmt) {
+            eng_obj_release(NULL, dst);
+            t->snap = 0;
+            dst = 0;
+        }
     }
     if (!dst) {
         /* A render target as well, so the snapshot can be brought up to date
@@ -3268,8 +3745,7 @@ static u32 eng_color_snapshot(void* user, u32 surface)
         eng_write_srv(dst, r, t->fmt, 1, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         CALL(s_dev, CreateRenderTargetView, r, NULL, obj_rtv(dst));
         s_obj[dst - 1].has_rtv = 1;
-        if (slot == npool) { if (npool >= 32) return 0; npool++; }
-        pool[slot].surface = surface; pool[slot].snap = dst;
+        t->snap = dst;
     }
     EngRecord* r = eng_rec_new();
     memset(r, 0, sizeof *r);
@@ -3408,15 +3884,23 @@ static ID3DBlob* eng_shader_load(const char* hlsl, u32 len, int stage, const cha
 
     const char* cache_dir = getenv("PS3RECOMP_DXBC_CACHE");
     char cpath[1024] = "";
-    ID3DBlob* blob = NULL;
+    ID3DBlob* blob = cache_dir && *cache_dir ? pso_recent_blob(cache_dir, stage, key) : NULL;
+    if (blob) {
+        pso_note_program(blob, stage, key);
+        return blob;
+    }
+    const double start = pso_clock_ms();
     if (cache_dir && *cache_dir) {
         int n = snprintf(cpath, sizeof cpath, "%s/%s_%016llx.dxbc", cache_dir, what, (unsigned long long)key);
         if (n < 0 || (size_t)n >= sizeof cpath) cpath[0] = 0;
         else blob = eng_read_dxbc(cpath, NULL);
     }
+    const double read = pso_clock_ms();
+    double compiled = read;
     if (!blob) {
         snprintf(name, sizeof name, "%s %016llx", what, (unsigned long long)hash);
         blob = eng_compile(hlsl, len, "main", stage == 0 ? "vs_5_0" : "ps_5_0", name);
+        compiled = pso_clock_ms();
         if (blob && cpath[0]) {
             _mkdir(cache_dir);
             char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.%lu.%lu.tmp", cpath, GetCurrentProcessId(), GetCurrentThreadId());
@@ -3429,6 +3913,14 @@ static ID3DBlob* eng_shader_load(const char* hlsl, u32 len, int stage, const cha
             }
         }
     }
+    const double end = pso_clock_ms();
+    if (end - start >= 20.0) {
+        extern uint32_t g_rsx_engine_frame;
+        fprintf(stderr, "[dxbc-slow] frame %u thread %lu %s_%016llx: read %.1f ms, compile %.1f ms, save %.1f ms\n",
+                g_rsx_engine_frame, GetCurrentThreadId(), what, (unsigned long long)key,
+                read - start, compiled - read, end - compiled);
+    }
+    if (cpath[0]) pso_note_program(blob, stage, key);
     return blob;
 }
 
@@ -3689,42 +4181,60 @@ static void eng_pipeline_release(void* user, u32 pipeline)
  * bakes the class into the state object where Metal does not. */
 extern double g_rsx_frame_pso_ms;   /* rsx_draw_engine.c: pipeline states built on the walker this frame */
 static DWORD s_walker_tid;
+static volatile LONG s_scale_gen;   /* bumped under s_pipe_lock on eng_rescale() */
+static __forceinline int eng_on_draw_thread(void)
+{
+    const DWORD tid = GetCurrentThreadId();
+    return (s_walker_tid && tid == s_walker_tid) || (s_enc_tid && tid == s_enc_tid);
+}
 static ID3D12PipelineState* eng_pso(u32 pipeline, int cls)
 {
     if (!pipeline || pipeline > s_pipe_count) return NULL;
     EngPipeline* p = &s_pipe[pipeline - 1];
-    if (!p->vs || p->failed[cls]) return NULL;
-    if (p->pso[cls]) return p->pso[cls];
-    LARGE_INTEGER pq0, pq1, pqf; QueryPerformanceFrequency(&pqf); QueryPerformanceCounter(&pq0);
-    /* Built under no lock -- the driver's compile, tens of ms for a state
-     * object it has not cached -- and published under it: the entry's desc
-     * and layout never change once it is in the table, and of two threads
-     * building the same one the first to publish wins. */
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
-    pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
-    pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
-                             : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
-                                        : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    ID3D12PipelineState* pso = NULL;
-    HRESULT hr = eng_create_pso(&pd, &pso);
-    AcquireSRWLockExclusive(&s_pipe_lock);
-    if (p->pso[cls]) RELEASE(pso);
-    else if (FAILED(hr)) {
-        static int n = 0;
-        if (n < 16 && ++n) fprintf(stderr, "[rsx engine/d3d12] pipeline state failed: 0x%08lX (removed 0x%08lX)\n",
-                              (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
-        p->failed[cls] = 1;
-    } else p->pso[cls] = pso;
-    ReleaseSRWLockExclusive(&s_pipe_lock);
-    QueryPerformanceCounter(&pq1);
-    const double pso_ms = (double)(pq1.QuadPart - pq0.QuadPart) * 1000.0 / (double)pqf.QuadPart;
-    const int on_walker = GetCurrentThreadId() == s_walker_tid;
-    if (on_walker) g_rsx_frame_pso_ms += pso_ms;
-    /* RSX_PSO_LOG=1: every pipeline state built, how long, and where. */
-    { static int lg = -1; if (lg < 0) lg = getenv("RSX_PSO_LOG") ? 1 : 0;
-      if (lg) fprintf(stderr, "[pso] pipeline %u class %d: %.2f ms on the %s\n", pipeline, cls, pso_ms,
-                      on_walker ? "walker" : "build thread"); }
-    return p->pso[cls];
+    if (eng_on_draw_thread()) {
+        ID3D12PipelineState* fast = __atomic_load_n(&p->pso[cls], __ATOMIC_ACQUIRE);
+        if (fast) return fast;
+    }
+    for (int tries = 0; tries < 2; tries++) {
+        AcquireSRWLockShared(&s_pipe_lock);
+        if (!p->vs || p->failed[cls]) { ReleaseSRWLockShared(&s_pipe_lock); return NULL; }
+        if (p->pso[cls]) { ID3D12PipelineState* got = p->pso[cls]; ReleaseSRWLockShared(&s_pipe_lock); return got; }
+        const LONG gen = s_scale_gen;
+        ID3DBlob* ps_ref = p->ps;
+        if (ps_ref) CALL0(ps_ref, AddRef);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
+        ReleaseSRWLockShared(&s_pipe_lock);
+        LARGE_INTEGER pq0, pq1, pqf; QueryPerformanceFrequency(&pqf); QueryPerformanceCounter(&pq0);
+        pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
+        pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                                 : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                            : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        ID3D12PipelineState* pso = NULL;
+        HRESULT hr = eng_create_pso(&pd, &pso);
+        RELEASE(ps_ref);
+        int stale = 0;
+        AcquireSRWLockExclusive(&s_pipe_lock);
+        if (gen != s_scale_gen) { RELEASE(pso); stale = 1; }
+        else if (p->pso[cls]) RELEASE(pso);
+        else if (FAILED(hr)) {
+            static int n = 0;
+            if (n < 16 && ++n) fprintf(stderr, "[rsx engine/d3d12] pipeline state failed: 0x%08lX (removed 0x%08lX)\n",
+                                  (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
+            p->failed[cls] = 1;
+        } else __atomic_store_n(&p->pso[cls], pso, __ATOMIC_RELEASE);
+        ID3D12PipelineState* ret = p->pso[cls];
+        ReleaseSRWLockExclusive(&s_pipe_lock);
+        QueryPerformanceCounter(&pq1);
+        const double pso_ms = (double)(pq1.QuadPart - pq0.QuadPart) * 1000.0 / (double)pqf.QuadPart;
+        const int on_walker = GetCurrentThreadId() == s_walker_tid;
+        if (on_walker) g_rsx_frame_pso_ms += pso_ms;
+        /* RSX_PSO_LOG=1: every pipeline state built, how long, and where. */
+        { static int lg = -1; if (lg < 0) lg = getenv("RSX_PSO_LOG") ? 1 : 0;
+          if (lg) fprintf(stderr, "[pso] pipeline %u class %d: %.2f ms on the %s\n", pipeline, cls, pso_ms,
+                          on_walker ? "walker" : "build thread"); }
+        if (!stale) return ret;
+    }
+    return NULL;
 }
 
 /* eng_pso, or for a pass into a target kept at the guest size the build whose
@@ -3735,16 +4245,24 @@ static ID3D12PipelineState* eng_pso_for(u32 pipeline, int cls, int unscaled)
     if (!unscaled || !pipeline || pipeline > s_pipe_count) return eng_pso(pipeline, cls);
     EngPipeline* p = &s_pipe[pipeline - 1];
     if (!p->ps_plain || s_scale == 1.0f) return eng_pso(pipeline, cls);
-    if (p->pso1[cls]) return p->pso1[cls];
-    if (!p->vs || p->failed1[cls]) return NULL;
+    if (eng_on_draw_thread()) {
+        ID3D12PipelineState* fast = __atomic_load_n(&p->pso1[cls], __ATOMIC_ACQUIRE);
+        if (fast) return fast;
+    }
+    AcquireSRWLockShared(&s_pipe_lock);
+    if (p->pso1[cls]) { ID3D12PipelineState* got = p->pso1[cls]; ReleaseSRWLockShared(&s_pipe_lock); return got; }
+    if (!p->vs || p->failed1[cls]) { ReleaseSRWLockShared(&s_pipe_lock); return NULL; }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
+    ID3DBlob* ps1_have = p->ps1;
+    if (ps1_have) CALL0(ps1_have, AddRef);
+    ReleaseSRWLockShared(&s_pipe_lock);
     LARGE_INTEGER pq0, pq1, pqf; QueryPerformanceFrequency(&pqf); QueryPerformanceCounter(&pq0);
     /* As eng_pso: compiled and built under no lock, published under it. The
      * blob cache hands out one blob per text, so two threads meet on ps1. */
-    ID3DBlob* ps1 = p->ps1 ? p->ps1 : eng_shader(p->ps_plain, 1, "fp");
+    ID3DBlob* ps1 = ps1_have ? ps1_have : eng_shader(p->ps_plain, 1, "fp");
     ID3D12PipelineState* pso = NULL;
     HRESULT hr = E_FAIL;
     if (ps1) {
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
         pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
         pd.PS.pShaderBytecode = CALL0(ps1, GetBufferPointer); pd.PS.BytecodeLength = CALL0(ps1, GetBufferSize);
         pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
@@ -3756,14 +4274,16 @@ static ID3D12PipelineState* eng_pso_for(u32 pipeline, int cls, int unscaled)
     if (!p->ps1 && ps1) { p->ps1 = ps1; CALL0(ps1, AddRef); }
     if (p->pso1[cls]) RELEASE(pso);
     else if (FAILED(hr)) p->failed1[cls] = 1;
-    else p->pso1[cls] = pso;
+    else __atomic_store_n(&p->pso1[cls], pso, __ATOMIC_RELEASE);
+    ID3D12PipelineState* ret = p->pso1[cls];
     ReleaseSRWLockExclusive(&s_pipe_lock);
+    RELEASE(ps1_have);
     QueryPerformanceCounter(&pq1);
     const double pso_ms = (double)(pq1.QuadPart - pq0.QuadPart) * 1000.0 / (double)pqf.QuadPart;
     if (GetCurrentThreadId() == s_walker_tid) g_rsx_frame_pso_ms += pso_ms;
     { static int lg = -1; if (lg < 0) lg = getenv("RSX_PSO_LOG") ? 1 : 0;
       if (lg) fprintf(stderr, "[pso] pipeline %u class %d, WPOS undivided: %.2f ms\n", pipeline, cls, pso_ms); }
-    return p->pso1[cls];
+    return ret;
 }
 
 /* ---- per-draw binding ------------------------------------------------------ */
@@ -3794,10 +4314,9 @@ static int eng_aniso_tex(u32 handle)
     const EngObj* o = eng_obj(handle);
     return o && o->kind == OBJ_TEXTURE && o->mips > 1;
 }
-static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
+static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso)
 {
-    aniso_ok = aniso_ok && g_eng_aniso_on && eng_aniso() > 1 && d->min_linear && d->mag_linear && d->mip_present;
-    const u64 key = ((u64)(aniso_ok ? eng_aniso() : 0) << 56) | (u64)d->min_linear | ((u64)d->mag_linear << 1)
+    const u64 key = ((u64)aniso << 56) | (u64)d->min_linear | ((u64)d->mag_linear << 1)
                   | ((u64)d->mip_linear << 2) | ((u64)d->mip_present << 3)
                   | ((u64)d->wrap_s << 4) | ((u64)d->wrap_t << 8) | ((u64)d->wrap_r << 12)
                   | ((u64)((u32)(d->min_lod * 256.0f) & 0xFFFu) << 16)
@@ -3818,17 +4337,31 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
     if (sd.MaxLOD < sd.MinLOD) sd.MaxLOD = sd.MinLOD;
     sd.MipLODBias = d->lod_bias < -16.0f ? -16.0f : d->lod_bias > 15.99f ? 15.99f : d->lod_bias;
     sd.MaxAnisotropy = 1;
-    if (aniso_ok) {
+    if (aniso) {
         sd.Filter = D3D12_FILTER_ANISOTROPIC;
-        sd.MaxAnisotropy = (UINT)eng_aniso();
+        sd.MaxAnisotropy = (UINT)aniso;
     }
     sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
     /* Border: transparent black, as the Metal engine's. */
     const int slot = (int)s_samp_count++;
-    CALL(s_dev, CreateSampler, &sd, cpu_handle(s_smp_cpu, s_smp_step, (u32)slot + 1));
+    CALL(s_dev, CreateSampler, &sd, cpu_slot(s_smp_base, s_smp_step, (u32)slot + 1));
     s_samp[slot].key = key;
     s_samp_hash[hi] = (u16)(slot + 1);
     return slot;
+}
+
+static int16_t eng_bound_sampler(u32 unit, const rsx_be_sampler_desc* d, int aniso_ok)
+{
+    int aniso = aniso_ok && g_eng_aniso_on ? eng_aniso() : 0;
+    if (aniso <= 1 || !d->min_linear || !d->mag_linear || !d->mip_present) aniso = 0;
+    EngSamplerBind* b = &s_sampler_bind[unit];
+    if (b->slot_plus_one && b->aniso == aniso && !memcmp(&b->desc, d, sizeof *d))
+        return (int16_t)(b->slot_plus_one - 1);
+    const int slot = eng_sampler_slot(d, aniso);
+    b->desc = *d;
+    b->aniso = aniso;
+    b->slot_plus_one = slot + 1;
+    return (int16_t)slot;
 }
 
 /* RSX_SUBMIT_EVERY=<n> (default 256, 0 off): hand the GPU what is recorded
@@ -3849,15 +4382,31 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
  * there, at twice the submits). */
 int g_eng_submit_every = -1;
 static int s_submit_idle = -1;
+static int s_submit_adaptive;
+static u32 s_submit_probe_at;
 static void eng_submit_early(void)
 {
     if (g_eng_submit_every < 0) {
         const char* e = getenv("RSX_SUBMIT_EVERY");
         g_eng_submit_every = e ? atoi(e) : 256;
+        s_submit_adaptive = !e;
     }
     if (s_submit_idle < 0) s_submit_idle = getenv("RSX_SUBMIT_IDLE") ? 1 : 0;
     if (g_eng_submit_every <= 0 || s_rec_count < (u32)g_eng_submit_every) return;
     if (s_submit_idle && ((s_rec_count & 7u) || !fence_done(s_fence_value))) return;
+    /* When at least two batches are still outstanding, let the encoder
+     * keep working on this list instead of burning through allocator slots.
+     * Recheck every 32 records, and cap this extension at one extra batch.
+     * Leave explicit settings, visibility reports and all required submits
+     * (including waits and presents) on their normal path. */
+    if (s_submit_adaptive && !s_submit_idle && g_eng_submit_every == 256 && s_enc_on &&
+        !s_vis_cur && !s_vis_npending && s_rec_count < 512 && s_fence_value > ENG_FENCE_STEP) {
+        if (s_rec_count < s_submit_probe_at) return;
+        if (!fence_done(s_fence_value - ENG_FENCE_STEP)) {
+            s_submit_probe_at = s_rec_count + 32;
+            return;
+        }
+    }
     eng_submit(0, 0);
 }
 
@@ -3896,10 +4445,10 @@ static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
     u32 need = eng_vs_need() | (s_vs_cb_seq == s_submit_seq ? s_vs_cb_more : 0u);
     if (bytes < rows) need = ENG_VS_BLOCKS_ALL;
     s_vs_cb_more = 0;
+    u8* dst;
     if (need == ENG_VS_BLOCKS_ALL) {
         if (!eng_stage_copy(data, bytes, &s_pending.vs_cb_off)) bytes = 0;
-    } else if (eng_stage_reserve(bytes, &s_pending.vs_cb_off)) {
-        u8* dst = eng_stage_ptr(s_pending.vs_cb_off);
+    } else if ((dst = eng_stage_reserve(bytes, &s_pending.vs_cb_off, s_stage_align)) != NULL) {
         for (u32 b = 0; b < 16u;) {
             if (!((need >> b) & 1u)) { b++; continue; }
             u32 e = b + 1u;
@@ -3927,37 +4476,65 @@ static int eng_reuse_vs_constants(void* user)
 static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!eng_stage_copy(data, bytes, &s_pending.ps_cb_off)) bytes = 0;
-    s_pending.ps_cb_bytes = bytes;
-    if (bytes < 16u) return;
     /* fp_alpha.w, the block's last lane: what WPOS is multiplied by
      * (eng_fp_blob), by the rule of eng_encode_draw. The targets are bound. */
     const float fx = eng_obj_fx(s_pending.nrt ? s_pending.rt[0] : s_pending.depth);
     const float k = fx != 1.0f && fx == s_scale ? 1.0f / s_scale : 1.0f;
-    memcpy(eng_stage_ptr(s_pending.ps_cb_off) + bytes - 4u, &k, sizeof k);
+    /* Consecutive draws often change only the vertex constants. Keep a CPU
+     * copy for comparison rather than reading write-combined upload memory.
+     * The offset in s_pending is valid only until eng_stage_submitted. */
+    static u8 last[512];
+    static float last_k;
+    const int reuse = s_ps_cached_bytes && bytes == s_ps_cached_bytes && k == last_k &&
+                      !memcmp(last, data, bytes - 4u);
+    if (s_tsheap) { /* RSX_GPU_TIME, counted and reported on the walker */
+        static u32 binds, hits;
+        static u64 saved;
+        if (reuse) { ++hits; saved += (bytes + s_stage_align - 1u) & ~(s_stage_align - 1u); }
+        if (++binds == 1000000) {
+            fprintf(stderr, "[rsx engine/d3d12] PS constants: %u/%u reused, %llu KiB aligned staging avoided\n",
+                    hits, binds, (unsigned long long)(saved >> 10));
+            binds = hits = 0; saved = 0;
+        }
+    }
+    if (reuse) return;
+    s_ps_cached_bytes = 0;
+    u8* dst = bytes ? eng_stage_reserve(bytes, &s_pending.ps_cb_off, s_stage_align) : NULL;
+    if (!bytes) s_pending.ps_cb_off = 0;
+    if (!dst) bytes = 0;
+    if (bytes) memcpy(dst, data, bytes < 16u ? bytes : bytes - 4u);
+    s_pending.ps_cb_bytes = bytes;
+    if (bytes < 16u) return;
+    memcpy(dst + bytes - 4u, &k, sizeof k);
+    if (bytes <= sizeof last) {
+        memcpy(last, data, bytes - 4u);
+        last_k = k;
+        s_ps_cached_bytes = bytes;
+    }
 }
 static void eng_bind_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
     memset(s_pending.tex, 0, sizeof s_pending.tex);
-    memset(s_pending.samp, 0xFF, sizeof s_pending.samp);   /* -1 */
+    memset(s_pending.samp, 0xFF, RSX_BE_MAX_TEXTURES * sizeof *s_pending.samp);   /* -1 */
     mask &= (1u << RSX_BE_MAX_TEXTURES) - 1u;
     for (unsigned long u; mask; mask &= mask - 1u) {
         _BitScanForward(&u, mask);
         s_pending.tex[u]  = textures[u];
-        s_pending.samp[u] = eng_sampler_slot(&samplers[u], eng_aniso_tex(textures[u]));
+        s_pending.samp[u] = eng_bound_sampler(u, &samplers[u], eng_aniso_tex(textures[u]));
     }
 }
 static void eng_bind_vertex_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
     memset(s_pending.vtex, 0, sizeof s_pending.vtex);
-    memset(s_pending.vsamp, 0xFF, sizeof s_pending.vsamp);
+    int16_t* vsamp = s_pending.samp + RSX_BE_MAX_TEXTURES;
+    memset(vsamp, 0xFF, RSX_BE_MAX_VERTEX_TEXTURES * sizeof *vsamp);
     mask &= (1u << RSX_BE_MAX_VERTEX_TEXTURES) - 1u;
     for (unsigned long u; mask; mask &= mask - 1u) {
         _BitScanForward(&u, mask);
         s_pending.vtex[u]  = textures[u];
-        s_pending.vsamp[u] = eng_sampler_slot(&samplers[u], 0);
+        vsamp[u] = eng_bound_sampler(RSX_BE_MAX_TEXTURES + u, &samplers[u], 0);
     }
 }
 /* Viewport and scissor are kept in guest pixels; eng_vp_sc scales them for
@@ -3993,12 +4570,13 @@ static void eng_set_depth_bias(void* user, float slope, float units, u32 depth_b
 }
 
 static void eng_draw_class(void* user, u32 cls) { (void)user; s_pending.draw_cls = cls; }
-/* DLSS / FSR object motion: the block rsx_dlss.cpp made for this draw, staged for its motion draw. */
-static void eng_record_mv(EngRecord* r)
+/* DLSS / FSR object motion: stage BEFORE eng_rec_new() so eng_stage_copy()
+ * can never flush the batch while a partially written record sits in it. */
+static int eng_stage_mv(u32* mv_cb_off)
 {
     float b[40];
-    r->mv = 0;
-    if (rsx_dlss_take_mv(b) && eng_stage_copy(b, sizeof b, &r->mv_cb_off)) r->mv = 1;
+    *mv_cb_off = 0;
+    return rsx_dlss_take_mv(b) && eng_stage_copy(b, sizeof b, mv_cb_off);
 }
 static void eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
                      u32 stride, const u32* indices, u32 index_count)
@@ -4006,16 +4584,17 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     (void)user;
     if (!vertex_count || !stride) return;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
-    u32 vb_off = 0, ib_off = 0;
+    u32 vb_off = 0, ib_off = 0, mv_cb_off = 0;
     if (!eng_stage_copy(vertices, vertex_count * stride, &vb_off)) return;
     if (indices && index_count && !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off)) return;
+    const int mv = eng_stage_mv(&mv_cb_off);
     EngRecord* r = eng_rec_new();
     *r = s_pending;
     r->kind = ENG_REC_DRAW; r->topology = topology; r->vbuf = 0;
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = indices ? index_count : 0;
     r->vis = s_vis_cur;
-    eng_record_mv(r);
+    r->mv = mv; r->mv_cb_off = mv_cb_off;
 }
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 vb_off,
                             u32 vertex_count, u32 stride, u32 ib_off, u32 index_count)
@@ -4023,13 +4602,15 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 v
     (void)user;
     if (!vertex_count || !stride || !buffer || buffer > s_buf_count || !s_buf[buffer - 1]) return;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
+    u32 mv_cb_off = 0;
+    const int mv = eng_stage_mv(&mv_cb_off);
     EngRecord* r = eng_rec_new();
     *r = s_pending;
     r->kind = ENG_REC_DRAW; r->topology = topology; r->vbuf = buffer;
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = index_count;
     r->vis = s_vis_cur;
-    eng_record_mv(r);
+    r->mv = mv; r->mv_cb_off = mv_cb_off;
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
@@ -4124,7 +4705,7 @@ typedef struct { u32 gen; D3D12_GPU_DESCRIPTOR_HANDLE gpu; SIZE_T src[RSX_BE_MAX
 #define ENG_SRV_TABS 256u
 static EngSrvTab s_srv_tab[ENG_SRV_TABS], s_vsrv_tab[16];
 static int s_tab_reuse = -1;
-typedef struct { int slots[ENG_SRV_TABLE]; D3D12_GPU_DESCRIPTOR_HANDLE gpu; } EngSmpTable;
+typedef struct { int16_t slots[ENG_SRV_TABLE]; D3D12_GPU_DESCRIPTOR_HANDLE gpu; } EngSmpTable;
 static EngSmpTable s_smp_tab[ENG_SMP_PER_SLOT / ENG_SRV_TABLE]; static u32 s_smp_ntab, s_smp_last;
 static ID3D12Resource* s_zero_cb;            /* bound where a draw stages no constants */
 static D3D12_RESOURCE_STATES s_offscreen_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -4255,11 +4836,16 @@ static void eng_use_helper_rootsig(void)
     CALL(s_list, SetGraphicsRootSignature, s_helper_rootsig);
     s_cur_helper_rs = 1; s_cur_pso = NULL; s_cur_targets_valid = 0;
 }
-/* The next helper pass's b0: n of ENG_HELPER_CONSTANTS floats. */
+/* The next helper pass's b0: n of ENG_HELPER_CONSTANTS floats. Buffered until
+ * eng_fullscreen_pass_at() allocates its SRV table so a mid-frame flush can
+ * never drop the root signature or constants before DrawInstanced. */
+static float s_helper_c[ENG_HELPER_CONSTANTS];
+static u32 s_helper_cn;
 static void eng_helper_constants(const float* v, u32 n)
 {
-    eng_use_helper_rootsig();
-    CALL(s_list, SetGraphicsRoot32BitConstants, 1, n, v, 0);
+    if (n > ENG_HELPER_CONSTANTS) n = ENG_HELPER_CONSTANTS;
+    memcpy(s_helper_c, v, n * sizeof(float));
+    s_helper_cn = n;
 }
 
 /* The list's descriptor rings ran dry mid-frame: submit what is encoded,
@@ -4320,17 +4906,17 @@ static D3D12_GPU_DESCRIPTOR_HANDLE eng_vs_table(const D3D12_CPU_DESCRIPTOR_HANDL
     return eng_srv_table_of(src, RSX_BE_MAX_VERTEX_TEXTURES, s_vsrv_tab, 4);
 }
 
-static D3D12_GPU_DESCRIPTOR_HANDLE eng_smp_table(const int* slots)
+static D3D12_GPU_DESCRIPTOR_HANDLE eng_smp_table(const int16_t* slots)
 {
-    if (s_smp_last < s_smp_ntab && memcmp(s_smp_tab[s_smp_last].slots, slots, sizeof(int) * ENG_SRV_TABLE) == 0)
+    if (s_smp_last < s_smp_ntab && memcmp(s_smp_tab[s_smp_last].slots, slots, sizeof s_smp_tab[0].slots) == 0)
         return s_smp_tab[s_smp_last].gpu;
     for (u32 i = 0; i < s_smp_ntab; i++)
-        if (memcmp(s_smp_tab[i].slots, slots, sizeof(int) * ENG_SRV_TABLE) == 0) { s_smp_last = i; return s_smp_tab[i].gpu; }
+        if (memcmp(s_smp_tab[i].slots, slots, sizeof s_smp_tab[i].slots) == 0) { s_smp_last = i; return s_smp_tab[i].gpu; }
     if (s_smp_used + ENG_SRV_TABLE > ENG_SMP_PER_SLOT) { eng_hard_flush(); }
     const u32 base = s_smp_used;
     s_smp_used += ENG_SRV_TABLE;
     D3D12_CPU_DESCRIPTOR_HANDLE src[ENG_SRV_TABLE];
-    for (u32 i = 0; i < ENG_SRV_TABLE; i++) src[i] = cpu_handle(s_smp_cpu, s_smp_step, slots[i] >= 0 ? (u32)slots[i] + 1 : 0);
+    for (u32 i = 0; i < ENG_SRV_TABLE; i++) src[i] = cpu_slot(s_smp_base, s_smp_step, slots[i] >= 0 ? (u32)slots[i] + 1 : 0);
     D3D12_CPU_DESCRIPTOR_HANDLE dst = cpu_handle(s_smp_gpu[s_slot], s_smp_step, base);
     UINT dst_size = ENG_SRV_TABLE;
     CALL(s_dev, CopyDescriptors, 1, &dst, &dst_size, ENG_SRV_TABLE, src, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -4351,7 +4937,14 @@ static void eng_helper_t1(D3D12_CPU_DESCRIPTOR_HANDLE srv) { s_helper_t1 = srv; 
 static void eng_fullscreen_pass_at(ID3D12PipelineState* pso, D3D12_CPU_DESCRIPTOR_HANDLE rtv, u32 w, u32 h,
                                    D3D12_CPU_DESCRIPTOR_HANDLE src_srv, const float* at_vp, const int* at_rect)
 {
+    const D3D12_CPU_DESCRIPTOR_HANDLE two[2] = { src_srv, s_helper_t1_set ? s_helper_t1 : obj_srv(0) };
+    s_helper_t1_set = 0;
+    const D3D12_GPU_DESCRIPTOR_HANDLE tbl = eng_srv_table(two, 2);   /* before state: may flush to a fresh list */
     eng_use_helper_rootsig();
+    if (s_helper_cn) {
+        CALL(s_list, SetGraphicsRoot32BitConstants, 1, s_helper_cn, s_helper_c, 0);
+        s_helper_cn = 0;
+    }
     CALL(s_list, OMSetRenderTargets, 1, &rtv, FALSE, NULL);
     D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
     D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
@@ -4364,9 +4957,7 @@ static void eng_fullscreen_pass_at(ID3D12PipelineState* pso, D3D12_CPU_DESCRIPTO
     CALL(s_list, SetPipelineState, pso);
     CALL(s_list, IASetPrimitiveTopology, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-    const D3D12_CPU_DESCRIPTOR_HANDLE two[2] = { src_srv, s_helper_t1_set ? s_helper_t1 : obj_srv(0) };
-    s_helper_t1_set = 0;
-    CALL(s_list, SetGraphicsRootDescriptorTable, 0, eng_srv_table(two, 2));
+    CALL(s_list, SetGraphicsRootDescriptorTable, 0, tbl);
     CALL(s_list, DrawInstanced, 3, 1, 0, 0);
     s_cur_pso = NULL; s_cur_targets_valid = 0;
 }
@@ -4732,6 +5323,8 @@ static void eng_ms_depth_sync(u32 h)
     res_transition(o->ms, &o->ms_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     res_transition(o->res, &o->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     bar_flush();
+    const D3D12_CPU_DESCRIPTOR_HANDLE srv[2] = { obj_srv_ms(h), obj_srv(0) };   /* the helper table is two wide */
+    const D3D12_GPU_DESCRIPTOR_HANDLE tbl = eng_srv_table(srv, 2);   /* before state: may flush to a fresh list */
     eng_use_helper_rootsig();
     const D3D12_CPU_DESCRIPTOR_HANDLE dsv = obj_dsv(h);
     CALL(s_list, OMSetRenderTargets, 0, NULL, FALSE, &dsv);
@@ -4742,8 +5335,7 @@ static void eng_ms_depth_sync(u32 h)
     CALL(s_list, SetPipelineState, s_zcopy_ms_pso);
     CALL(s_list, IASetPrimitiveTopology, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-    const D3D12_CPU_DESCRIPTOR_HANDLE srv[2] = { obj_srv_ms(h), obj_srv(0) };   /* the helper table is two wide */
-    CALL(s_list, SetGraphicsRootDescriptorTable, 0, eng_srv_table(srv, 2));
+    CALL(s_list, SetGraphicsRootDescriptorTable, 0, tbl);
     CALL(s_list, DrawInstanced, 3, 1, 0, 0);
     s_cur_pso = NULL; s_cur_targets_valid = 0;
 }
@@ -4758,6 +5350,7 @@ static void eng_ms_depth_sync(u32 h)
  * (s_plane_surface) and shows the HDR colour of the pixels that still show
  * what the plane says. RSX_HDR_HIGHLIGHTS=0 leaves it out. */
 static ID3D12Resource* s_plane; static D3D12_RESOURCE_STATES s_plane_state;
+static ID3D12Resource* s_plane_dead; static u64 s_plane_dead_fence;
 static u32 s_plane_w, s_plane_h, s_plane_surface;
 static ID3D12DescriptorHeap* s_plane_rtv; static ID3D12DescriptorHeap* s_plane_srv;
 /* The plane at w x h (made or made again), for the frame `surface`; 0 if it cannot be. */
@@ -4769,9 +5362,8 @@ static int eng_hdr_plane_ready(u32 surface, u32 w, u32 h)
     if (!s_plane || s_plane_w != w || s_plane_h != h) {
         /* A new size (rare): the old one may still be named by the open list
          * or one in flight; released once the submit after it has run. */
-        static ID3D12Resource* dead; static u64 dead_fence;
-        if (dead) { fence_wait(dead_fence); RELEASE(dead); }
-        if (s_plane) { dead = s_plane; dead_fence = s_eb->fence; s_plane = NULL; }
+        if (s_plane_dead) { fence_wait(s_plane_dead_fence); RELEASE(s_plane_dead); s_plane_dead_fence = 0; }
+        if (s_plane) { s_plane_dead = s_plane; s_plane_dead_fence = s_eb->fence; s_plane = NULL; }
         D3D12_CLEAR_VALUE cv = {0}; cv.Format = DXGI_FORMAT_R32G32_UINT;
         s_plane = make_texture(DXGI_FORMAT_R32G32_UINT, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                                D3D12_RESOURCE_STATE_RENDER_TARGET, &cv);
@@ -4793,63 +5385,95 @@ static ID3D12PipelineState* eng_pso_plane(u32 pipeline, int cls)
 {
     if (!pipeline || pipeline > s_pipe_count) return NULL;
     EngPipeline* p = &s_pipe[pipeline - 1];
-    if (!p->vs || !p->hdr_plane || p->failedh[cls]) return NULL;
-    if (p->psoh[cls]) return p->psoh[cls];
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
-    pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
-    pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
-                             : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
-                                        : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    if (pd.NumRenderTargets != 1) return NULL;
-    pd.NumRenderTargets = 2;
-    pd.RTVFormats[1] = DXGI_FORMAT_R32G32_UINT;
-    pd.BlendState.RenderTarget[1] = pd.BlendState.RenderTarget[0];
-    pd.BlendState.RenderTarget[1].BlendEnable = FALSE;
-    pd.BlendState.RenderTarget[1].LogicOpEnable = FALSE;
-    pd.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    pd.BlendState.IndependentBlendEnable = TRUE;
-    ID3D12PipelineState* pso = NULL;
-    const HRESULT hr = eng_create_pso(&pd, &pso);
-    AcquireSRWLockExclusive(&s_pipe_lock);
-    if (p->psoh[cls]) RELEASE(pso);
-    else if (FAILED(hr)) {
-        fprintf(stderr, "[rsx engine/d3d12] HDR: highlight-plane pipeline state failed: 0x%08lX (pipeline %u)\n", (long)hr, pipeline);
-        p->failedh[cls] = 1;
+    if (eng_on_draw_thread()) {
+        ID3D12PipelineState* fast = __atomic_load_n(&p->psoh[cls], __ATOMIC_ACQUIRE);
+        if (fast) return fast;
     }
-    else p->psoh[cls] = pso;
-    ReleaseSRWLockExclusive(&s_pipe_lock);
-    return p->psoh[cls];
+    for (int tries = 0; tries < 2; tries++) {
+        AcquireSRWLockShared(&s_pipe_lock);
+        if (!p->vs || !p->hdr_plane || p->failedh[cls]) { ReleaseSRWLockShared(&s_pipe_lock); return NULL; }
+        if (p->psoh[cls]) { ID3D12PipelineState* got = p->psoh[cls]; ReleaseSRWLockShared(&s_pipe_lock); return got; }
+        const LONG gen = s_scale_gen;
+        ID3DBlob* ps_ref = p->ps;
+        if (ps_ref) CALL0(ps_ref, AddRef);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
+        ReleaseSRWLockShared(&s_pipe_lock);
+        pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
+        pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                                 : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                            : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        if (pd.NumRenderTargets != 1) { RELEASE(ps_ref); return NULL; }
+        pd.NumRenderTargets = 2;
+        pd.RTVFormats[1] = DXGI_FORMAT_R32G32_UINT;
+        pd.BlendState.RenderTarget[1] = pd.BlendState.RenderTarget[0];
+        pd.BlendState.RenderTarget[1].BlendEnable = FALSE;
+        pd.BlendState.RenderTarget[1].LogicOpEnable = FALSE;
+        pd.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.BlendState.IndependentBlendEnable = TRUE;
+        ID3D12PipelineState* pso = NULL;
+        const HRESULT hr = eng_create_pso(&pd, &pso);
+        RELEASE(ps_ref);
+        int stale = 0;
+        AcquireSRWLockExclusive(&s_pipe_lock);
+        if (gen != s_scale_gen) { RELEASE(pso); stale = 1; }
+        else if (p->psoh[cls]) RELEASE(pso);
+        else if (FAILED(hr)) {
+            fprintf(stderr, "[rsx engine/d3d12] HDR: highlight-plane pipeline state failed: 0x%08lX (pipeline %u)\n", (long)hr, pipeline);
+            p->failedh[cls] = 1;
+        }
+        else __atomic_store_n(&p->psoh[cls], pso, __ATOMIC_RELEASE);
+        ID3D12PipelineState* ret = p->psoh[cls];
+        ReleaseSRWLockExclusive(&s_pipe_lock);
+        if (!stale) return ret;
+    }
+    return NULL;
 }
 
 static ID3D12PipelineState* eng_pso_ms(u32 pipeline, int cls)
 {
     if (!pipeline || pipeline > s_pipe_count) return NULL;
     EngPipeline* p = &s_pipe[pipeline - 1];
-    if (!p->vs || p->failedms[cls]) return NULL;
-    if (p->psoms[cls]) return p->psoms[cls];
-    /* As eng_pso. A sample count that changed meanwhile (eng_ms_apply, which
-     * drops these) makes the build stale: dropped, not published. */
-    const u32 n = s_ms_n;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
-    pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
-    pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
-                             : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
-                                        : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    pd.SampleDesc.Count = n; pd.SampleDesc.Quality = 0;
-    pd.RasterizerState.MultisampleEnable = TRUE;
-    ID3D12PipelineState* pso = NULL;
-    const HRESULT hr = eng_create_pso(&pd, &pso);
-    AcquireSRWLockExclusive(&s_pipe_lock);
-    if (p->psoms[cls] || n != s_ms_n) RELEASE(pso);
-    else if (FAILED(hr)) {
-        static int nf = 0;
-        if (nf < 16 && ++nf) fprintf(stderr, "[rsx engine/d3d12] MSAA x%u pipeline state failed: 0x%08lX (pipeline %u class %d)\n",
-                               n, (long)hr, pipeline, cls);
-        p->failedms[cls] = 1;
+    if (eng_on_draw_thread()) {
+        ID3D12PipelineState* fast = __atomic_load_n(&p->psoms[cls], __ATOMIC_ACQUIRE);
+        if (fast) return fast;
     }
-    else p->psoms[cls] = pso;
-    ReleaseSRWLockExclusive(&s_pipe_lock);
-    return p->psoms[cls];
+    for (int tries = 0; tries < 2; tries++) {
+        AcquireSRWLockShared(&s_pipe_lock);
+        if (!p->vs || p->failedms[cls]) { ReleaseSRWLockShared(&s_pipe_lock); return NULL; }
+        if (p->psoms[cls]) { ID3D12PipelineState* got = p->psoms[cls]; ReleaseSRWLockShared(&s_pipe_lock); return got; }
+        /* As eng_pso. A sample count or scale that changed meanwhile makes the
+         * build stale: dropped, not published. */
+        const u32 n = s_ms_n;
+        const LONG gen = s_scale_gen;
+        ID3DBlob* ps_ref = p->ps;
+        if (ps_ref) CALL0(ps_ref, AddRef);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
+        ReleaseSRWLockShared(&s_pipe_lock);
+        pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
+        pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                                 : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                            : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.SampleDesc.Count = n; pd.SampleDesc.Quality = 0;
+        pd.RasterizerState.MultisampleEnable = TRUE;
+        ID3D12PipelineState* pso = NULL;
+        const HRESULT hr = eng_create_pso(&pd, &pso);
+        RELEASE(ps_ref);
+        int stale = 0;
+        AcquireSRWLockExclusive(&s_pipe_lock);
+        if (gen != s_scale_gen || n != s_ms_n) { RELEASE(pso); stale = 1; }
+        else if (p->psoms[cls]) RELEASE(pso);
+        else if (FAILED(hr)) {
+            static int nf = 0;
+            if (nf < 16 && ++nf) fprintf(stderr, "[rsx engine/d3d12] MSAA x%u pipeline state failed: 0x%08lX (pipeline %u class %d)\n",
+                                   n, (long)hr, pipeline, cls);
+            p->failedms[cls] = 1;
+        }
+        else __atomic_store_n(&p->psoms[cls], pso, __ATOMIC_RELEASE);
+        ID3D12PipelineState* ret = p->psoms[cls];
+        ReleaseSRWLockExclusive(&s_pipe_lock);
+        if (!stale) return ret;
+    }
+    return NULL;
 }
 /* A pipeline's state with a polygon offset baked in (eng_set_depth_bias), by
  * (pipeline, topology class, sample count, WPOS build, bias, slope). Built on
@@ -4880,22 +5504,33 @@ static ID3D12PipelineState* eng_pso_bias(u32 pipeline, int cls, int ms, int unsc
     if (found) return got;
     /* The WPOS-undivided build's pixel shader comes from eng_pso_for. */
     if (unscaled && !eng_pso_for(pipeline, cls, 1)) return NULL;
+    AcquireSRWLockShared(&s_pipe_lock);
+    const LONG gen = s_scale_gen;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
-    pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
-    pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
-                             : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
-                                        : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    ID3DBlob* ps_ref = unscaled && p->ps1 ? p->ps1 : p->ps;
+    if (ps_ref) CALL0(ps_ref, AddRef);
     if (unscaled && p->ps1) {
         pd.PS.pShaderBytecode = CALL0(p->ps1, GetBufferPointer);
         pd.PS.BytecodeLength  = CALL0(p->ps1, GetBufferSize);
     }
+    ReleaseSRWLockShared(&s_pipe_lock);
+    pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
+    pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                             : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                        : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     if (msn > 1) { pd.SampleDesc.Count = msn; pd.SampleDesc.Quality = 0; pd.RasterizerState.MultisampleEnable = TRUE; }
     pd.RasterizerState.DepthBias = bias;
     pd.RasterizerState.DepthBiasClamp = 0.0f;
     pd.RasterizerState.SlopeScaledDepthBias = slope;
     ID3D12PipelineState* pso = NULL;
     const HRESULT hr = eng_create_pso(&pd, &pso);
+    RELEASE(ps_ref);
     AcquireSRWLockExclusive(&s_bias_lock);
+    if (!unscaled && gen != ReadAcquire(&s_scale_gen)) {
+        RELEASE(pso);
+        ReleaseSRWLockExclusive(&s_bias_lock);
+        return NULL;
+    }
     for (u32 i = 0; i < s_bias_pso_n; i++) {
         const EngBiasPso* e = &s_bias_pso[i];
         if (e->pipeline == pipeline && e->cls == (u8)cls && e->unscaled == (u8)unscaled && e->msn == msn &&
@@ -5075,7 +5710,7 @@ static void eng_encode_draw(const EngRecord* r)
         if (!o || hazard) { srv[u] = obj_srv(0); continue; }
         if (o->ms && o->ms_dirty) eng_ms_resolve((u32)(o - s_obj) + 1);
         if (o->zc_flags) eng_ms_clear_due((u32)(o - s_obj) + 1);
-        obj_transition(h, ENG_SHADER_READ);
+        res_transition(o->res, &o->state, ENG_SHADER_READ);
         srv[u] = obj_srv(h);
     }
     bar_flush();
@@ -5086,15 +5721,12 @@ static void eng_encode_draw(const EngRecord* r)
      * tables' slots are reused -- so both are taken again until neither
      * flushed, then everything is bound on the list that draws. */
     D3D12_GPU_DESCRIPTOR_HANDLE st, sm;
-    int smp[ENG_SRV_TABLE];
-    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) smp[u] = r->samp[u];
-    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) smp[RSX_BE_MAX_TEXTURES + u] = r->vsamp[u];
     D3D12_GPU_DESCRIPTOR_HANDLE vt;
     for (int tries = 0;; tries++) {
         const u32 gen = s_list_gen;
         st = eng_ps_table(srv);
         vt = eng_vs_table(srv + RSX_BE_MAX_TEXTURES);
-        sm = eng_smp_table(smp);
+        sm = eng_smp_table(r->samp);
         if (gen == s_list_gen || tries) break;
     }
     D3D12_GPU_DESCRIPTOR_HANDLE vsm = sm; vsm.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_smp_step;
@@ -5334,9 +5966,6 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
         EngObj* o = eng_owner(r->vtex[u]);
         if (o && o != t && o != sn) { srv[RSX_BE_MAX_TEXTURES + u] = obj_srv(r->vtex[u]); vt_h[u] = r->vtex[u]; }
     }
-    int smp[ENG_SRV_TABLE];
-    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) smp[u] = r->samp[u];
-    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) smp[RSX_BE_MAX_TEXTURES + u] = r->vsamp[u];
 
     if (ms) res_transition(t->ms, &t->ms_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     else    res_transition(t->res, &t->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -5350,7 +5979,7 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
         const u32 gen = s_list_gen;
         st = eng_ps_table(srv);
         vt = eng_vs_table(srv + RSX_BE_MAX_TEXTURES);
-        sm = eng_smp_table(smp);
+        sm = eng_smp_table(r->samp);
         if (gen == s_list_gen || tries) break;
     }
     eng_bound_check();
@@ -5490,11 +6119,13 @@ static void eng_encode_mv_draw(const EngRecord* r)
         EngObj* o = eng_owner(r->vtex[u]);
         if (o && o != c0 && o != z) { srv[RSX_BE_MAX_TEXTURES + u] = obj_srv(r->vtex[u]); vt_h[u] = r->vtex[u]; }
     }
-    const D3D12_GPU_DESCRIPTOR_HANDLE stt = eng_srv_table(srv, ENG_SRV_TABLE);
-    int smp[ENG_SRV_TABLE];
-    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) smp[u] = r->samp[u];
-    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) smp[RSX_BE_MAX_TEXTURES + u] = r->vsamp[u];
-    const D3D12_GPU_DESCRIPTOR_HANDLE sm = eng_smp_table(smp);
+    D3D12_GPU_DESCRIPTOR_HANDLE stt, sm;
+    for (int tries = 0;; tries++) {
+        const u32 gen = s_list_gen;
+        stt = eng_srv_table(srv, ENG_SRV_TABLE);
+        sm = eng_smp_table(r->samp);
+        if (gen == s_list_gen || tries) break;
+    }
     D3D12_RESOURCE_STATES mst = (D3D12_RESOURCE_STATES)*st;
     res_transition(res, &mst, D3D12_RESOURCE_STATE_RENDER_TARGET);
     *st = (u32)mst;
@@ -5576,9 +6207,12 @@ static void eng_encode_begin(void)
         const u32 k = s_eb->seq % 256u;
         memset(&s_trs[k], 0, sizeof s_trs[k]);
         s_trs[k].seq = s_eb->seq + 1; s_trs[k].frame = s_tr_frame; s_trs[k].enc = tr_now();
-        s_tr_d0 = s_gt_draws; s_tr_cur = k + 1;
+        s_tr_cur = k + 1;
     }
     eng_list_begin();
+    /* Opening the list collects GPU timings and can reset the interval
+     * counters. Taking this baseline earlier wraps the draw count. */
+    s_tr_d0 = s_gt_draws;
     s_enc.begun = 1; s_enc.at = 0; s_enc.copied = 0; s_enc.nsy = 0; s_enc.pass_key = ~0ull;
 }
 
@@ -5896,7 +6530,7 @@ static u64 eng_submit_list(u64 batch_fence)
         if (s_tsheap) QueryPerformanceCounter(&s_ts_slot[s_slot].cpu_exec);
         s_ts_slot[s_slot].tr = 0;
         EngTrSub* ts = tr_on() && s_tr_cur ? &s_trs[s_tr_cur - 1] : NULL;
-        if (ts) { s_ts_slot[s_slot].tr = s_tr_cur; ts->exec = tr_now(); ts->recs = s_enc.at; ts->queries = s_q_used; ts->draws = (u32)(s_gt_draws - s_tr_d0); ts->wait = s_submit_kind; ts->rec = s_tr_first; s_tr_first = 0; }
+        if (ts) { s_ts_slot[s_slot].tr = s_tr_cur; ts->exec = tr_now(); ts->recs = s_enc.at; ts->queries = s_q_used; ts->draws = (u32)(s_gt_draws - s_tr_d0); ts->wait = s_submit_kind; ts->rec = s_eb->first_record_ms; }
         CALL(s_queue, ExecuteCommandLists, copies ? 2u : 1u, copies ? lists : lists + 1);
         if (ts) ts->done = tr_now();
     }
@@ -5959,7 +6593,7 @@ static __declspec(align(64)) volatile LONG s_tick;     /* bumped by the walker w
 static __declspec(align(64)) volatile LONG s_tock;     /* the last of those the encoder is done with */
 static __declspec(align(64)) volatile LONG s_ebi;      /* batches submitted */
 static __declspec(align(64)) volatile LONG s_enc_sleep;
-static volatile LONG s_enc_waited, s_enc_quit;
+static volatile LONG s_enc_waited, s_enc_quit, s_batch_waited;
 static __declspec(align(64)) LONG s_wbi;               /* the batch being recorded */
 static u32 s_pub_at;                                   /* records of it handed over */
 static HANDLE s_enc_thread;
@@ -5997,7 +6631,10 @@ static void eng_enc_run(void)
         }
         b->pub = 0; b->closed = 0;
         s_eb = &s_batch[(u32)(s_ebi + 1) % ENG_BATCHES];
-        WriteRelease(&s_ebi, s_ebi + 1);
+        /* Pair the release with the walker's waiter registration. Either it
+         * sees the new slot on its recheck, or we see the waiter and wake it. */
+        InterlockedIncrement(&s_ebi);
+        if (s_batch_waited) WakeByAddressSingle((void*)&s_ebi);
     }
 }
 
@@ -6012,7 +6649,7 @@ static DWORD WINAPI eng_encoder(LPVOID arg)
             if (!spin_while_equal(&s_tick, seen)) {
                 InterlockedExchange(&s_enc_sleep, 1);
                 if (ReadAcquire(&s_tick) == seen) WaitOnAddress(&s_tick, &seen, sizeof seen, INFINITE);
-                InterlockedExchange(&s_enc_sleep, 0);
+                WriteRelease(&s_enc_sleep, 0);
             }
             continue;
         }
@@ -6026,8 +6663,9 @@ static DWORD WINAPI eng_encoder(LPVOID arg)
 
 static void eng_enc_wake(void)
 {
-    WriteRelease(&s_tick, s_tick + 1);
-    MemoryBarrier();
+    /* Publish the records and order the following sleeper check against the
+     * encoder's interlocked registration, in one operation. */
+    InterlockedIncrement(&s_tick);
     if (s_enc_sleep) WakeByAddressSingle((void*)&s_tick);
 }
 /* Whether the encoder may be given work now. Once it may not (an upscaler was
@@ -6051,17 +6689,42 @@ static void eng_enc_publish(void)
     WriteRelease(&s_wb->pub, (LONG)s_rec_count);
     eng_enc_wake();
 }
-/* The walker waits until the encoder has done all it was given: `done` says. */
+/* The walker is the only waiter on either progress counter. Register before
+ * rechecking, paired with the encoder's interlocked progress update. A
+ * timeout only rechecks the counter: it never releases a batch or a fence. */
+static void eng_wait_progress(volatile LONG* progress, LONG seen, volatile LONG* waiting)
+{
+    if (spin_while_equal(progress, seen)) return;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("RSX_HITCH_LOG") || getenv("RSX_SYNC_STATS");
+    const double start = trace ? tr_now() : 0.0;
+    u32 timeouts = 0;
+    InterlockedExchange(waiting, 1);
+    while (ReadAcquire(progress) == seen) {
+        if (!WaitOnAddress(progress, &seen, sizeof seen, 2) && GetLastError() == ERROR_TIMEOUT) {
+            timeouts++;
+            /* A pending tick must not leave a sleeping encoder stranded. */
+            if (s_enc_sleep && ReadAcquire(&s_tick) != ReadAcquire(&s_tock))
+                WakeByAddressSingle((void*)&s_tick);
+        }
+    }
+    WriteRelease(waiting, 0);
+    if (trace) {
+        const double ms = tr_now() - start;
+        if (ms > 5.0)
+            fprintf(stderr, "[rsx engine/d3d12] encoder %s wait %.2f ms, %u timeouts, progress %ld -> %ld\n",
+                    progress == &s_ebi ? "batch slot" : "drain", ms, timeouts, seen, ReadAcquire(progress));
+    }
+}
+
+/* The walker waits until the encoder has done all it was given. */
 static void eng_enc_wait_tock(void)
 {
     const LONG want = s_tick;
     for (;;) {
         const LONG have = ReadAcquire(&s_tock);
         if (have == want) return;
-        if (spin_while_equal(&s_tock, have)) continue;
-        InterlockedExchange(&s_enc_waited, 1);
-        if (ReadAcquire(&s_tock) == have) WaitOnAddress(&s_tock, (void*)&have, sizeof have, 100);
-        InterlockedExchange(&s_enc_waited, 0);
+        eng_wait_progress(&s_tock, have, &s_enc_waited);
     }
 }
 /* Every record so far encoded and every batch before this one submitted. The
@@ -6111,7 +6774,7 @@ static void eng_enc_stop(void)
  * encoder's to submit. */
 static void eng_batch_open(void)
 {
-    for (u32 i = 0; i < ENG_BATCHES; i++) s_batch[i].rec = s_batch_rec[i];
+    s_submit_probe_at = 0;
     const int want = eng_enc_wanted();
     if (want != s_enc_on) {
         eng_enc_drain();
@@ -6124,7 +6787,7 @@ static void eng_batch_open(void)
     while (s_enc_on) {   /* a free one */
         const LONG have = ReadAcquire(&s_ebi);
         if (s_wbi - have < ENG_BATCHES) break;
-        if (!spin_while_equal(&s_ebi, have)) SwitchToThread();
+        eng_wait_progress(&s_ebi, have, &s_batch_waited);
     }
     s_wb = &s_batch[s_enc_on ? (u32)s_wbi % ENG_BATCHES : 0];
     s_wb->chain_n = 0; s_wb->copy_n = 0;
@@ -6137,7 +6800,7 @@ static void eng_batch_open(void)
 static EngRecord* eng_rec_new(void)
 {
     if (s_enc_on && s_rec_count - s_pub_at >= ENG_PUB) eng_enc_publish();
-    if (!s_rec_count && tr_on()) s_tr_first = tr_now();
+    if (!s_rec_count && tr_on()) s_wb->first_record_ms = tr_now();
     return &s_wb->rec[s_rec_count++];
 }
 
@@ -6359,13 +7022,16 @@ static int eng_present_async(UINT interval, UINT flags)
 
 static void eng_present_thread_stop(void)
 {
-    if (!s_pres_thread) return;
-    eng_present_join();
-    s_pres_quit = 1;
-    SetEvent(s_pres_go);
-    WaitForSingleObject(s_pres_thread, 2000);
-    CloseHandle(s_pres_thread);
-    s_pres_thread = NULL;
+    if (s_pres_thread) {
+        eng_present_join();
+        s_pres_quit = 1;
+        SetEvent(s_pres_go);
+        WaitForSingleObject(s_pres_thread, 2000);
+        CloseHandle(s_pres_thread);
+        s_pres_thread = NULL;
+    }
+    if (s_pres_go) { CloseHandle(s_pres_go); s_pres_go = NULL; }
+    if (s_pres_done) { CloseHandle(s_pres_done); s_pres_done = NULL; }
 }
 
 static void eng_swapchain_release(void)
@@ -6416,6 +7082,9 @@ static int eng_read_vsync(void)
  * v-sync with a frame queue of our own (s_lat_frames), drains the GPU, restyles
  * the window and makes a new swap chain (a frame or two of black). */
 static void eng_rescale(void);   /* below */
+static ID3D12Resource* s_ovl; static D3D12_RESOURCE_STATES s_ovl_state;
+static ID3D12Resource* s_ovl_dead; static u64 s_ovl_dead_fence;
+static u32 s_ovl_w, s_ovl_h; static int s_ovl_dirty;
 static void eng_display_reload(void)
 {
     g_rsx_display_reload = 0;
@@ -6434,11 +7103,22 @@ static void eng_display_reload(void)
     eng_read_scale();
     eng_read_hdr();
     if (s_scale != os) eng_rescale();
-    /* HDR switched, or the display's changed (eng_hdr_poll): a new swap
-     * chain; only the levels: from the next present. */
-    const int hdr_new = s_hdr_want != ohdr || s_hdr_force;
+    /* Only recreate the swap chain for HDR when the effective HDR state
+     * actually changes (toggling HDR on an SDR display keeps the SDR chain). */
+    const int hdr_asked = s_hdr_want != ohdr || s_hdr_force;
     s_hdr_force = 0;
-    if (!hdr_new && s_hdr_on) { const EngHdrDisplay d = eng_hdr_display(); eng_hdr_levels(&d); }
+    EngHdrDisplay hd = { 0, 0, 0.0f, 0.0f };
+    int hdr_target = 0;
+    if (s_hdr_want && s_present_hdr_pso) {
+        hd = eng_hdr_display();
+        hdr_target = hd.hdr;
+        if (hdr_target) eng_hdr_levels(&hd);
+        else if (hdr_asked && !s_hdr_on)
+            fprintf(stderr, "[rsx engine/d3d12] HDR: %s; the picture stays SDR\n",
+                    hd.found ? "Windows has HDR off for this display (Settings > Display > Use HDR)"
+                             : "the display under the window was not found");
+    }
+    const int hdr_new = hdr_target != s_hdr_on;
     if ((u32)eng_ms_want() != s_ms_n) eng_ms_apply(eng_ms_want());
     if (s_vsync != ov) fprintf(stderr, "[RSX d3d12] vsync %d\n", s_vsync);
     /* on another display now (a windowed window keeps its place) */
@@ -6448,6 +7128,10 @@ static void eng_display_reload(void)
     const int queue_new = s_vsync != ov && s_lat_wait;
     if (s_display == od && s_win_w == ow && s_win_h == oh && !hdr_new && !moved && !queue_new) return;
     eng_gpu_idle();
+    if (!hdr_target) {
+        RELEASE(s_ovl); RELEASE(s_ovl_dead); s_ovl_dead_fence = 0; s_ovl_w = s_ovl_h = 0; s_ovl_dirty = 0;
+        RELEASE(s_plane); RELEASE(s_plane_dead); s_plane_dead_fence = 0; s_plane_w = s_plane_h = s_plane_surface = 0;
+    }
     const EngDisplayMode nd = s_display;
     s_display = od;
     eng_swapchain_release();
@@ -6469,8 +7153,10 @@ static void eng_display_reload(void)
     }
     s_moved = 0;   /* (that placing is ours) */
     IDXGIFactory4* factory = NULL;
-    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory)) || eng_swapchain_create(factory) != 0)
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory)) || eng_swapchain_create(factory) != 0) {
         fprintf(stderr, "[RSX d3d12] could not make a swap chain for the new display mode\n");
+        s_ready = 0;
+    }
     RELEASE(factory);
     fprintf(stderr, "[RSX d3d12] display: %s %ux%u, vsync %d\n",
             s_display == DISP_FULLSCREEN ? "full screen" : s_display == DISP_BORDERLESS ? "borderless" : "windowed",
@@ -6488,7 +7174,9 @@ static void eng_rescale(void)
 {
     eng_gpu_idle();
     eng_copy_pso_stop();
+    rsx_dlss_set_scale(s_scale);
     AcquireSRWLockExclusive(&s_pipe_lock);
+    InterlockedIncrement(&s_scale_gen);
     u32 np = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
         EngPipeline* p = &s_pipe[i];
@@ -6516,6 +7204,8 @@ static void eng_rescale(void)
     }
     for (u32 i = 0; i < s_fallback_n; i++) eng_obj_release(NULL, s_fallback_depth[i]);
     s_fallback_n = 0;
+    for (u32 i = 0; i < s_fallback_drop_n; i++) eng_obj_release(NULL, s_fallback_drop[i]);
+    s_fallback_drop_n = 0;
     for (u32 i = 0; i < s_snap_pool_n; i++) RELEASE(s_snap_pool[i].res);
     s_snap_pool_n = 0;
     eng_rt_pool_empty();
@@ -6533,6 +7223,7 @@ static void eng_rescale(void)
         if (nw == o->w && nh == o->h) continue;
         RELEASE(o->res);
         RELEASE(o->ms);   /* made again at its next MSAA pass */
+        if (o->snap) { u32 sn = o->snap; o->snap = 0; eng_obj_release(NULL, sn); }
         if (s_plane && s_plane_surface == h) { RELEASE(s_plane); s_plane_w = s_plane_h = s_plane_surface = 0; }
         o->ms_dirty = o->ms_stale = o->ms_znewer = 0;
         o->zc_flags = 0;
@@ -6584,9 +7275,14 @@ static void eng_fullscreen_restore(void)
     }
     for (u32 i = 0; i < 3; i++) RELEASE(s_backbuf[i]);
     HRESULT hr = CALL(s_swap, ResizeBuffers, 0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
-    if (FAILED(hr)) { fprintf(stderr, "[rsx engine/d3d12] ResizeBuffers after full screen failed: 0x%08lX\n", (long)hr); return; }
+    if (FAILED(hr)) {
+        fprintf(stderr, "[rsx engine/d3d12] ResizeBuffers after full screen failed: 0x%08lX\n", (long)hr);
+        eng_swapchain_release(); s_ready = 0; return;
+    }
     for (u32 i = 0; i < 3; i++) {
-        if (FAILED(CALL(s_swap, GetBuffer, i, &IID_ID3D12Resource, (void**)&s_backbuf[i]))) return;
+        if (FAILED(CALL(s_swap, GetBuffer, i, &IID_ID3D12Resource, (void**)&s_backbuf[i]))) {
+            eng_swapchain_release(); s_ready = 0; return;
+        }
         CALL(s_dev, CreateRenderTargetView, s_backbuf[i], NULL, cpu_handle(s_backbuf_rtv_heap, s_rtv_step, i));
     }
 }
@@ -6616,8 +7312,6 @@ static u32 eng_aa_target(u32 w, u32 h)
 /* s_walker_tid (above eng_pso): the thread that encodes -- PSO time there is walker time. */
 /* The overlay's RGBA8 target while the back buffer is HDR (eng_overlay_draw),
  * the window's size: made or made again; 0 if it cannot be. */
-static ID3D12Resource* s_ovl; static D3D12_RESOURCE_STATES s_ovl_state;
-static u32 s_ovl_w, s_ovl_h;
 static ID3D12DescriptorHeap* s_ovl_rtv; static ID3D12DescriptorHeap* s_ovl_srv;
 static int eng_overlay_target_ready(u32 w, u32 h)
 {
@@ -6627,15 +7321,15 @@ static int eng_overlay_target_ready(u32 w, u32 h)
     if (!s_ovl || s_ovl_w != w || s_ovl_h != h) {
         /* the old one may still be named by a list in flight: released once
          * the submit after it has run */
-        static ID3D12Resource* dead; static u64 dead_fence;
-        if (dead) { fence_wait(dead_fence); RELEASE(dead); }
-        if (s_ovl) { dead = s_ovl; dead_fence = eng_retire_fence(); s_ovl = NULL; }
+        if (s_ovl_dead) { fence_wait(s_ovl_dead_fence); RELEASE(s_ovl_dead); s_ovl_dead_fence = 0; }
+        if (s_ovl) { s_ovl_dead = s_ovl; s_ovl_dead_fence = eng_retire_fence(); s_ovl = NULL; }
         D3D12_CLEAR_VALUE cv = {0}; cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         s_ovl = make_texture(DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                              D3D12_RESOURCE_STATE_RENDER_TARGET, &cv);
         if (!s_ovl) return 0;
         s_ovl_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
         s_ovl_w = w; s_ovl_h = h;
+        s_ovl_dirty = 1;
         CALL(s_dev, CreateRenderTargetView, s_ovl, NULL, cpu_handle(s_ovl_rtv, s_rtv_step, 0));
         D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
         sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -6650,7 +7344,8 @@ static int eng_overlay_target_ready(u32 w, u32 h)
  * again, and nothing assumed bound. With an HDR back buffer the overlay draws
  * into an RGBA8 target of its own, cleared to nothing, which kOverlayHdrHLSL
  * then lays over the frame at the paper white: the overlay sees the same
- * format either way. */
+ * format either way. When the callback reports drew==0, the HDR blend pass
+ * and next frame's clear are skipped. */
 static void eng_overlay_draw(D3D12_CPU_DESCRIPTOR_HANDLE rtv)
 {
     void* user = NULL;
@@ -6660,16 +7355,21 @@ static void eng_overlay_draw(D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     memset(&sd, 0, sizeof sd);
     if (FAILED(CALL(s_swap, GetDesc1, &sd))) return;
     const int hdr = s_hdr_on && s_overlay_hdr_pso && eng_overlay_target_ready(s_win_w, s_win_h);
+    if (s_hdr_on && !hdr) return;   /* never hand FP16 to the SDR overlay callback */
     const D3D12_CPU_DESCRIPTOR_HANDLE back = rtv;
     if (hdr) {
-        res_transition(s_ovl, &s_ovl_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        bar_flush();
         rtv = cpu_handle(s_ovl_rtv, s_rtv_step, 0);
-        const float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        CALL(s_list, ClearRenderTargetView, rtv, none, 0, NULL);
+        if (s_ovl_dirty) {
+            res_transition(s_ovl, &s_ovl_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            bar_flush();
+            const float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            CALL(s_list, ClearRenderTargetView, rtv, none, 0, NULL);
+            s_ovl_dirty = 0;
+        }
         sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
     CALL(s_list, OMSetRenderTargets, 1, &rtv, FALSE, NULL);
+    int drew = -1;
     rsx_overlay_frame f;
     memset(&f, 0, sizeof f);
     f.api = RSX_OVERLAY_D3D12;
@@ -6678,13 +7378,15 @@ static void eng_overlay_draw(D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     f.device = s_dev; f.queue = s_queue; f.list = s_list;
     f.format = (u32)sd.Format;
     f.target = (u64)rtv.ptr;
+    f.drew = &drew;
     fn(&f, user);
     ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
     CALL(s_list, SetDescriptorHeaps, 2, heaps);
     CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
     s_cur_pso = NULL; s_cur_targets_valid = 0;
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    if (hdr) {
+    if (hdr && drew != 0) {
+        s_ovl_dirty = 1;
         res_transition(s_ovl, &s_ovl_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         bar_flush();
         const float k[8] = { s_hdr_white / 80.0f, s_hdr_peak / 80.0f, s_hdr_srgb ? 1.0f : 0.0f, 0.0f,
@@ -6717,6 +7419,16 @@ static void eng_submit(u32 present_surface, int wait)
     }
     if (s_fs_restore && present_surface) eng_fullscreen_restore();
     if (!s_rec_count && !present_surface) return;
+    if (ReadAcquire(&s_pso_warming)) {
+        s_pso_frame_records += s_rec_count;
+        if (present_surface) {
+            /* Count the whole frame, including batches handed to the encoder.
+             * A short hold avoids ramping up again on an occasional light flip. */
+            if (s_pso_frame_records >= 1024)
+                InterlockedExchange64(&s_pso_busy_until, (LONG64)GetTickCount64() + 250);
+            s_pso_frame_records = 0;
+        }
+    }
     eng_poll_submits();
 
     /* The submit record: what completion has to deliver. */
@@ -6765,16 +7477,17 @@ static void eng_submit(u32 present_surface, int wait)
     if (present_surface) {
         EngObj* src = eng_owner(present_surface);
         const int ready = eng_present_turn();
-        if (src && s_blit_pso && ready) {
-            ID3D12Resource* dst; D3D12_CPU_DESCRIPTOR_HANDLE rtv;
-            D3D12_RESOURCE_STATES before;
+        if (src && s_blit_pso && ready && (s_headless ? (s_offscreen != NULL) : (s_swap != NULL))) {
+            ID3D12Resource* dst = NULL; D3D12_CPU_DESCRIPTOR_HANDLE rtv = {0};
+            D3D12_RESOURCE_STATES before = D3D12_RESOURCE_STATE_COMMON;
             if (s_headless) { dst = s_offscreen; rtv = cpu_handle(s_backbuf_rtv_heap, s_rtv_step, 0); before = s_offscreen_state; }
             else {
                 eng_present_join();   /* the last frame's present, if it is paced on its thread */
                 bbi = CALL0(s_swap, GetCurrentBackBufferIndex);
-                dst = s_backbuf[bbi]; rtv = cpu_handle(s_backbuf_rtv_heap, s_rtv_step, bbi);
-                before = D3D12_RESOURCE_STATE_PRESENT; windowed = 1;
+                dst = bbi < 3 ? s_backbuf[bbi] : NULL;
+                if (dst) { rtv = cpu_handle(s_backbuf_rtv_heap, s_rtv_step, bbi); before = D3D12_RESOURCE_STATE_PRESENT; windowed = 1; }
             }
+            if (dst) {
             /* RSX_AA=fxaa: the frame through FXAA first, at its own size. */
             u32 shown = present_surface;
             if (rsx_aa_mode() == 1 && s_fxaa_pso && !s_headless) {
@@ -6817,10 +7530,17 @@ static void eng_submit(u32 present_surface, int wait)
                     eng_helper_t1(cpu_handle(s_plane_srv, s_srv_step, 0));
                 }
                 ppso = s_present_hdr_pso;
-            } else if (!s_headless && !s_hdr_on && s_sharpen_pso && g_rsx_sharpness > 0) {
-                const float amount = g_rsx_sharpness * 0.01f;
-                eng_helper_constants(&amount, 1);
-                ppso = s_sharpen_pso;
+            } else if (!s_headless) {
+                /* Only pair taps on an exact, pixel-aligned grid. A fractional
+                 * viewport origin (e.g. letterboxing) changes their weights. */
+                float box = 0.0f;
+                if (lvp[0] == floorf(lvp[0]) && lvp[1] == floorf(lvp[1])) {
+                    if (lvp[2] * 2 == src->w && lvp[3] * 2 == src->h) box = 2.0f;
+                    if (lvp[2] * 4 == src->w && lvp[3] * 4 == src->h) box = 4.0f;
+                }
+                const float k[2] = { g_rsx_sharpness * 0.01f, box };
+                eng_helper_constants(k, 2);
+                if (!s_hdr_on && s_sharpen_pso && g_rsx_sharpness > 0) ppso = s_sharpen_pso;
             }
             eng_fullscreen_pass_at(ppso, rtv, s_win_w, s_win_h,
                                    obj_srv(shown), s_headless ? NULL : lvp, s_headless ? NULL : lrect);
@@ -6843,6 +7563,7 @@ static void eng_submit(u32 present_surface, int wait)
             if (windowed) res_transition(dst, &st, D3D12_RESOURCE_STATE_PRESENT);
             else s_offscreen_state = st;
             bar_flush();
+            }
         }
     }
 
@@ -7055,9 +7776,16 @@ static int eng_readback_async(void* user, u32 surface, u32 gw, u32 gh, void* out
     s_arb_clock++;
     EngArb* a = NULL;
     for (int i = 0; i < ENG_ARB_SLOTS; i++) if (s_arb[i].surface == surface) { a = &s_arb[i]; break; }
-    if (!a) {   /* a free slot, else the one used longest ago (its copies are dropped) */
-        EngArb* lru = &s_arb[0];
-        for (int i = 0; i < ENG_ARB_SLOTS; i++) if (s_arb[i].last_use < lru->last_use) lru = &s_arb[i];
+    if (!a) {   /* a free slot, else the oldest idle slot (never overwrite in-flight copies) */
+        EngArb* lru = NULL;
+        for (int i = 0; i < ENG_ARB_SLOTS; i++) {
+            int busy = 0;
+            for (int k = 0; k < ENG_ARB_RING; k++)
+                if (s_arb[i].fence[k] && !fence_done(s_arb[i].fence[k])) { busy = 1; break; }
+            if (busy) continue;
+            if (!lru || s_arb[i].last_use < lru->last_use) lru = &s_arb[i];
+        }
+        if (!lru) return 0;
         a = lru;
         for (int k = 0; k < ENG_ARB_RING; k++) a->fence[k] = 0;
         a->surface = surface;
@@ -7294,12 +8022,13 @@ static void eng_release_device(void)
 {
     eng_enc_stop();
     eng_present_thread_stop();
-    if (s_swap && s_display == DISP_FULLSCREEN) CALL(s_swap, SetFullscreenState, FALSE, NULL);
+    eng_swapchain_release();
     RELEASE(s_zero_cb); RELEASE(s_readback); s_readback_cap = 0; RELEASE(s_aux_alloc);
+    RELEASE(s_shot); s_shot_cap = 0; s_shot_due = 0;
     RELEASE(s_stencil_srv); RELEASE(s_null_tex); RELEASE(s_blit_pso); RELEASE(s_depth_pso); RELEASE(s_depth_pack_pso);
     RELEASE(s_present_pso); RELEASE(s_fxaa_pso); RELEASE(s_sharpen_pso); RELEASE(s_present_hdr_pso); rsx_hdr_display_release();
-    RELEASE(s_plane); RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;
-    RELEASE(s_overlay_hdr_pso); RELEASE(s_ovl); RELEASE(s_ovl_rtv); RELEASE(s_ovl_srv); s_ovl_w = s_ovl_h = 0;
+    RELEASE(s_plane); RELEASE(s_plane_dead); s_plane_dead_fence = 0; RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;
+    RELEASE(s_overlay_hdr_pso); RELEASE(s_ovl); RELEASE(s_ovl_dead); s_ovl_dead_fence = 0; RELEASE(s_ovl_rtv); RELEASE(s_ovl_srv); s_ovl_w = s_ovl_h = 0; s_ovl_dirty = 0;
     RELEASE(s_depth_ms_pso); RELEASE(s_depth_pack_ms_pso); RELEASE(s_zcopy_ms_pso);
     RELEASE(s_helper_vs_blob); RELEASE(s_helper_blit_blob);
     RELEASE(s_snap_copy_ps); RELEASE(s_snap_copy_ms_ps); RELEASE(s_mv_ps);
@@ -7318,14 +8047,14 @@ static void eng_release_device(void)
     RELEASE(s_clist);
     RELEASE(s_srv_gpu); RELEASE(s_srv_cpu); RELEASE(s_rtv_cpu); RELEASE(s_dsv_cpu); RELEASE(s_smp_cpu);
     RELEASE(s_rtv_ms); RELEASE(s_dsv_ms); RELEASE(s_srv_ms);
-    RELEASE(s_list);
+    RELEASE(s_list1); RELEASE(s_list);
     if (s_fence_event) { CloseHandle(s_fence_event); s_fence_event = NULL; }
     RELEASE(s_fence); s_fence_value = s_fence_exec = 0; s_fence_sub = 0;
-    for (u32 i = 0; i < 3; i++) RELEASE(s_backbuf[i]);
-    if (s_lat_wait) { CloseHandle(s_lat_wait); s_lat_wait = NULL; }
-    RELEASE(s_backbuf_rtv_heap); RELEASE(s_offscreen); RELEASE(s_swap);
+    RELEASE(s_backbuf_rtv_heap); RELEASE(s_offscreen);
+    RELEASE(s_infoq);
     RELEASE(s_queue); RELEASE(s_dev);
     if (s_hwnd) {
+        rsx_host_mouse_detach();
         DestroyWindow(s_hwnd); s_hwnd = NULL;
         /* its WM_QUIT: left in the queue it closes the next message box or window at once */
         MSG m;
@@ -7377,6 +8106,7 @@ int rsx_d3d12_engine_init(u32 width, u32 height, const char* title)
     s_zero_cb = make_buffer(D3D12_HEAP_TYPE_UPLOAD, 16384, D3D12_RESOURCE_STATE_GENERIC_READ);
     if (s_zero_cb) { void* m = NULL; D3D12_RANGE nr = {0, 0}; if (SUCCEEDED(CALL(s_zero_cb, Map, 0, &nr, &m))) { memset(m, 0, 16384); CALL(s_zero_cb, Unmap, 0, NULL); } }
     s_zero_va = s_zero_cb ? CALL0(s_zero_cb, GetGPUVirtualAddress) : 0;
+    for (u32 i = 0; i < ENG_BATCHES; i++) s_batch[i].rec = s_batch_rec[i];
     s_ready = 1;
     eng_batch_open();
     if (rsx_draw_engine_init(s_width, s_height) != 0) {

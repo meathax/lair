@@ -293,8 +293,8 @@ typedef struct rsx_draw_backend {
                  u32 index_count);
     /* Optional: vertex and index data the engine keeps across frames.
      * buffer_wrap takes ownership of `data` -- page-aligned, `bytes` a whole
-     * number of pages -- and frees it once the buffer has been released and
-     * the GPU is done with it; on failure (0) the caller still owns it.
+     * number of pages -- and may free it immediately after copying it.
+     * On failure (0) the caller still owns it.
      * draw_buffer is draw() with the vertices, and the indices when
      * index_count is nonzero, read from such a buffer at byte offsets. */
     u32  (*buffer_wrap)(void* user, void* data, u32 bytes);
@@ -462,6 +462,7 @@ typedef struct rsx_overlay_frame {
     void* list;              /* D3D12: ID3D12GraphicsCommandList*, recording */
     u32  format;             /* D3D12: the target's DXGI_FORMAT */
     u64  target;             /* D3D12: the target's RTV (D3D12_CPU_DESCRIPTOR_HANDLE.ptr) */
+    int* drew;               /* optional: set to 0 if the callback drew nothing, 1 if it drew */
 } rsx_overlay_frame;
 typedef void (*rsx_overlay_fn)(const rsx_overlay_frame* f, void* user);
 void rsx_overlay_set(rsx_overlay_fn fn, void* user);

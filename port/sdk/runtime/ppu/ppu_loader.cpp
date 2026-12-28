@@ -946,7 +946,14 @@ static volatile LONG g_resv_reg_lock = 0;
  * 16-byte-block of ea so unrelated structures never serialize; same-structure
  * contention (which is inherent) still serializes on one slot. */
 #define PPU_RESV_LOCKS 1024
+#ifdef _WIN32
+/* The hash still serializes the same 16-byte blocks. Keep unrelated locks
+ * and the registry count on separate cache lines when several PPUs commit. */
+struct alignas(64) PpuResvLock { volatile LONG held; };
+static PpuResvLock g_resv_locks[PPU_RESV_LOCKS];
+#else
 static volatile LONG g_resv_locks[PPU_RESV_LOCKS];
+#endif
 /* PPU_RESV_STORE=1 -> also invalidate reservations on PLAIN stores (vm_write32/64)
  * to a reserved word, matching real PPC (any store to the reservation granule
  * kills it). stwcx-break alone covers stwcx-vs-stwcx ABA, but a value that returns
@@ -1148,9 +1155,27 @@ extern "C" void ppu_resv_break_line(uint32_t ea)
             c->reserve_addr = PPU_RESV_INVALID;
     }
 }
+#ifdef _WIN32
+static inline volatile LONG* resv_slot(uint64_t ea)
+{
+    return &g_resv_locks[((uint32_t)ea >> 4) & (PPU_RESV_LOCKS - 1)].held;
+}
+static inline void resv_lock(volatile LONG* L)
+{
+    unsigned backoff = 1;
+    while (__atomic_load_n(L, __ATOMIC_RELAXED) || _InterlockedExchange(L, 1)) {
+        for (unsigned i = 0; i < backoff; ++i) YieldProcessor();
+        if (backoff < 8) backoff *= 2;
+    }
+}
+/* Only the owner clears this host lock. Publish every reservation break
+ * to the next owner. The guest word CAS itself remains seq_cst. */
+static inline void resv_unlock(volatile LONG* L) { __atomic_store_n(L, 0, __ATOMIC_RELEASE); }
+#else
 static inline volatile LONG* resv_slot(uint64_t ea) { return &g_resv_locks[((uint32_t)ea >> 4) & (PPU_RESV_LOCKS - 1)]; }
 static inline void resv_lock(volatile LONG* L)   { while (_InterlockedExchange(L, 1)) { while (*L) YieldProcessor(); } }
 static inline void resv_unlock(volatile LONG* L) { _InterlockedExchange(L, 0); }
+#endif
 static inline void ppu_resv_break(uint64_t addr)   /* MUST hold g_resv_lock */
 {
     /* Opt-in skip (see ppu_resv_open_note). The caller's own reservation is the
@@ -1745,10 +1770,13 @@ extern "C" int g_ppu_vm_slow_stores = 1;
 static void ppu_hotread_init(void)
 {
     g_hotread_on = getenv("PPU_HOTREAD") ? 1 : 0;
+    /* Match VmInlineInit's diagnostics at guest startup. SPU_ATOM_EA can
+     * also arm g_barrier_sync_watch later, from the SPU thread. */
     g_ppu_vm_slow_reads  = (g_hotread_on || getenv("PPU_HOTMAP") || getenv("PPU_RWATCH") ||
-                            getenv("PPU_FORCE_READ_ADDR")) ? 1 : 0;
+                            getenv("PPU_FORCE_READ_ADDR") || getenv("YDKJ_RWATCH") ||
+                            getenv("PPU_RVAL") || getenv("PPU_RVAL64") || getenv("PPU_SPINBT")) ? 1 : 0;
     g_ppu_vm_slow_stores = (getenv("GCM_PARK_WRITE_LOG") || getenv("PPU_WVAL") || getenv("PPU_WWATCH") ||
-                            getenv("PPU_WW_GUARD")) ? 1 : 0;
+                            getenv("PPU_WW_GUARD") || getenv("GCM_PARK_WATCH") || getenv("SPU_ATOM_EA")) ? 1 : 0;
     /* PPU_SLOW_STORES=1 sends every store through the function (PT=<hex>,
      * the truncation hunt, needs it too). Windows did that by default while
      * the inline path was five tests long: it measured slower than the call
@@ -2964,11 +2992,15 @@ extern "C" int g_ppu_icall_full = -1;
  * some fifteen tests a call. With none armed ps3_indirect_call skips the lot.
  * The store watches are in the list so that a run hunting a bad write goes
  * through the full path, call-target stack included. */
-static int icall_diag_armed(void)
+static __attribute__((noinline)) int icall_diag_armed(void)
 {
+    /* PS3_CALLTRACE also names the JSONL file for firmware calls. Only
+     * a positive count requests indirect-call logging here (see ctr_n). */
+    const char* trace = getenv("PS3_CALLTRACE");
+    if (trace && atoi(trace) > 0) return 1;
     static const char* const names[] = {
         "PPU_CSCHECK", "PS3_ICALL_GATE", "BCTRL_RING", "PS3_BREADCRUMB", "PPU_TOCWATCH",
-        "PS3_CALLTRACE", "FLOW_FORCE_RTCFG", "SPURS_TRACE", "PS3_PRX_CALLTRACE", "PPU_TOCFIX",
+        "FLOW_FORCE_RTCFG", "SPURS_TRACE", "PS3_PRX_CALLTRACE", "PPU_TOCFIX",
         "PPU_RETWATCH", "PPU_ICALL_SLOW",
         "GCM_PARK_WRITE_LOG", "GCM_PARK_WATCH", "PPU_WVAL", "PPU_WWATCH", "PPU_WW_GUARD", "PT",
     };
@@ -3028,6 +3060,7 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
 
 static void ps3_indirect_call_full(ppu_context* ctx);
 
+#ifndef _WIN32
 /* The distance from g_trampoline_fn to g_dispatch_depth, both this file's
  * thread-locals: the same on every thread, as a thread's thread-locals are one
  * block laid out once for the image. On macOS each access to a __thread
@@ -3035,9 +3068,10 @@ static void ps3_indirect_call_full(ppu_context* ctx);
  * fast path's two -- the depth before the call, the trampoline after it --
  * were a fifth of the game thread while a level loads: Unreal's package loader
  * is virtual calls through and through. One lookup and this offset reach both.
- * Where a thread-local is a load off a register (Windows, Linux) it saves an
+ * Where a thread-local is a load off a register (Linux) it saves an
  * instruction or two. 0 until the first call works it out. */
 static ptrdiff_t s_tramp_to_depth;
+#endif
 
 /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
  * the guest had it (b<cond>lrl branches through LR; CTR must not change). The
@@ -3060,23 +3094,31 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
      * keep arrays on the stack, and with them in this frame every indirect
      * call of the title set up and checked a stack cookie and a 600-byte
      * frame it never used. PPU_ICALL_SLOW=1 takes the full path always. */
-    { if (__builtin_expect(g_ppu_icall_full < 0, 0)) g_ppu_icall_full = icall_diag_armed();
-      if (__builtin_expect(!g_ppu_icall_full, 1)) {
+    { int full = __atomic_load_n(&g_ppu_icall_full, __ATOMIC_RELAXED);
+      if (__builtin_expect(full < 0, 0)) {
+          full = icall_diag_armed();
+          __atomic_store_n(&g_ppu_icall_full, full, __ATOMIC_RELAXED);
+      }
+      if (__builtin_expect(!full, 1)) {
           const uint32_t addr = (uint32_t)ctx->ctr;
           const uint64_t* const set = icall_set(addr);
           uint64_t e = __atomic_load_n(&set[0], __ATOMIC_RELAXED);
           if ((uint32_t)(e >> 32) != addr) e = __atomic_load_n(&set[1], __ATOMIC_RELAXED);
           const int32_t dist = __builtin_expect((uint32_t)(e >> 32) == addr, 1) ? (int32_t)(uint32_t)e : icall_find(addr);
           if (__builtin_expect(dist != 0, 1)) {
-              /* The depth and the trampoline through one thread-local
-               * lookup (s_tramp_to_depth). */
               void (**const tramp)(void*) = &g_trampoline_fn;
+#ifdef _WIN32
+              /* Both variables use a single TLS base on Windows. Let the
+               * compiler fold their offsets into the loads and stores. */
+              int* const depth = &g_dispatch_depth;
+#else
               ptrdiff_t d = __atomic_load_n(&s_tramp_to_depth, __ATOMIC_RELAXED);
               if (__builtin_expect(!d, 0)) {
                   d = (char*)&g_dispatch_depth - (char*)tramp;
                   __atomic_store_n(&s_tramp_to_depth, d, __ATOMIC_RELAXED);
               }
               int* const depth = (int*)((char*)tramp + d);
+#endif
               if (__builtin_expect(*depth <= 4000, 1)) {
                   const ppu_fn fn = (ppu_fn)(ICALL_BASE + dist);
                   ++*depth;

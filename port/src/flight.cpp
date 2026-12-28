@@ -9,6 +9,7 @@
 #include "settings.h"
 #include "tune.h"
 #include "camera.h"
+#include "flight_motion.h"
 #include "host_input.h"
 #include <windows.h>
 #include <math.h>
@@ -62,6 +63,105 @@ static void scaled(uint32_t ea, float factor)
     const float v = g_rf(ea);
     if (v != rate.ours) rate.base = v;
     rate.ours = rate.base * factor; g_wf(ea, rate.ours);
+}
+
+/* The guest's second ground probe begins at flight height, so it can
+ * miss the lip of a deck. Repeat its under-body test (0017F810..87C)
+ * ahead along the velocity, from ten units up. Only accept objects the
+ * game itself flags as solid footing (0019B52C..570), never a high roof. */
+static float deck_clearance(const ppu_context* ctx, uint32_t c, uint32_t skip, V3 pos, V3 velocity, float time)
+{
+    GuestCall h(ctx);
+    const uint32_t m = (uint32_t)((h.gpr[1] - 0x180) & ~0xFull);
+    g_wf(m, pos.x + velocity.x * time); g_wf(m + 4, pos.y + 10);
+    g_wf(m + 8, pos.z + velocity.z * time); g_wf(m + 12, 0);
+    g_w32(m + 0x18, 0);
+    h.gpr[1] = m - 0x100;
+    h.gpr[3] = c; h.gpr[4] = m; h.gpr[5] = m + 0x10; h.gpr[6] = skip;
+    h.gpr[7] = m + 0x20; h.gpr[8] = 0; h.gpr[9] = m + 0x18;
+    func_0019B2E8(&h);
+    if (!(uint32_t)h.gpr[3] || !vm_base[m + 0x18]) return 1e6f;
+    const float gap = pos.y - g_rf(m + 0x10);
+    return gap > -5 ? gap : 1e6f;
+}
+
+/* Check the path of the body, including sideways drift after a turn. Leave
+ * special moves and scripted contacts to the game. */
+static void approach(const ppu_context* ctx, uint32_t c, uint32_t body, float dt, float& pitch, float& yaw, float& low)
+{
+    const uint32_t grip = g_r32(c + 0xCCC);
+    if ((grip && grip != 6) || vm_base[c + 0x5A0] || vm_base[c + 0x760] || !TUNE("slide", 1)) return;
+    const uint32_t geo = g_r32(c + 0x80), v = body + 0x90;
+    V3 velocity = { g_rf(v), g_rf(v + 4), g_rf(v + 8) };
+    const float speed = len(velocity);
+    if (!geo || !(speed > 1 && speed < 500)) return;
+    const V3 pos = { g_rf(geo + 0x30), g_rf(geo + 0x34), g_rf(geo + 0x38) };
+    const V3 from = pos + V3{0, 1, 0};
+    /* Same exclusion list built at 0017F798 and returned at 0016FCC8.
+     * It includes the player and rider. Don't rebuild it or change it. */
+    const uint32_t skip = g_r32(0xB50250 - 0x7E7C);
+    const bool filtered = skip && g_r32(skip);
+    if (filtered && speed > 20 && TUNE("decks", 1)) {
+        const float gap = fminf(deck_clearance(ctx, c, skip, pos, velocity, .32f), deck_clearance(ctx, c, skip, pos, velocity, .16f));
+        if (gap < low) {
+#ifdef LAIR_DEV
+            if (TUNE("flog", 0)) printf("[deck] dt %.4f speed %.1f low %.2f gap %.2f vy %.2f\n", dt, speed, low, gap, velocity.y);
+#endif
+            low = gap;
+        }
+    }
+    const V3 dir = velocity * (1 / speed);
+    const float reach = speed * fmaxf(.24f, dt);
+    /* A wider sweep at speed suggests a direction on a near miss.
+     * Only a contact along the body's own path can brake it. */
+    const float radius = TUNE("bodyradius", 4.5f);
+    const float outer = radius + TUNE("margin", 6.5f) * ramp((speed - 40) / 120);
+    V3 n = {};
+    float distance = lair_sweep(ctx, c, from, dir, reach, outer, &n);
+    bool graze = false;
+    if (distance < reach && outer > radius) {
+        V3 inner = {};
+        const float hit = lair_sweep(ctx, c, from, dir, reach, radius, &inner);
+        if (hit < reach) { distance = hit; n = inner; }
+        else graze = true;
+    }
+    /* A hull or parapet may stop the player while allowing the camera
+     * through. Check the inner path with the game's own body filter too. */
+    if (filtered && TUNE("solid", 1)) {
+        V3 solid = {};
+        const float hit = lair_sweep(ctx, c, from, dir, reach, radius, &solid, skip);
+        if (hit < reach && (graze || hit < distance) && dot(dir, solid) < 0) {
+            distance = hit; n = solid; graze = false;
+#ifdef LAIR_DEV
+            if (TUNE("flog", 0)) printf("[solid] speed %.1f distance %.2f\n", speed, distance);
+#endif
+        }
+    }
+    if (distance >= reach) return;
+    const float closing = -dot(velocity, n);
+    if (!(closing > 0)) return;
+    [[maybe_unused]] float removed = 0;
+    if (!graze) {
+        removed = slide(velocity, n, distance, dt);
+        g_wf(v, velocity.x); g_wf(v + 4, velocity.y); g_wf(v + 8, velocity.z);
+    }
+    /* Skim a wall on the side already being travelled. Climb on a square
+     * approach or duck under a ceiling. Ease off as the nose turns clear. */
+    const float sy = sinf(yaw), cy = cosf(yaw), cp = cosf(pitch);
+    const float into = -dot({ sy * cp, -sinf(pitch), cy * cp }, n);
+    const float side = cy * n.x - sy * n.z;
+    const float weight = ramp(1 - distance / reach) * ramp(into / .45f) * (graze ? .35f * ramp(closing / 30) : 1);
+    lair_camera_approach(weight * ramp(closing / 45));
+    const float bank = ramp((fabsf(side) - .12f) / .42f) * (1 - ramp(fabsf(n.y) / .7f));
+    yaw = wrap(yaw + copysignf(bank * 1.8f * weight * dt, side));
+    const bool down = n.y < -.25f || (n.y < .25f && g_rf(c + 0x8D4) - from.y < 15);
+    const float lift = (1 - bank) * 1.6f * weight * dt;
+    if (down && pitch < .65f) pitch += lift;
+    if (!down && pitch > -.85f) pitch -= lift;
+#ifdef LAIR_DEV
+    if (TUNE("flog", 0)) printf("[%s] dt %.4f speed %.2f dist %.3f n %.3f %.3f %.3f closing %.2f removed %.2f lift %.4f side %.3f\n",
+        graze ? "near" : "slide", dt, speed, distance, n.x, n.y, n.z, closing, removed, lift, side);
+#endif
 }
 
 /* func_0017F63C(flight controller, &, &): steering, thrust and drag of one frame.
@@ -132,6 +232,23 @@ void func_0017F63C(ppu_context* ctx)
     static float idle, fired = 9; const bool steady = state == 0 || state == 3 || state == 7;       /* flying, braking, diving steeper than 35 degrees */
     { HostPad h; lair_host_pad_peek(&h); fired = h.held & H_X ? 0 : fired + dt; }
     idle = who != c || on_p || !steady ? 0 : idle + dt;
+    /* Scenery and the edge of the level can set a new heading and full
+     * bank in a single tick. Keep the game's destination but don't treat
+     * that step as a request for maximum angular velocity. Yield immediately
+     * to a deliberate turn, a special move, or scripted control. */
+    static float deflection;
+    static bool was_steady;
+    const uint32_t grip = g_r32(c + 0xCCC);
+    const bool ordinary = steady && (!grip || grip == 6) && !vm_base[c + 0x5A0] && !vm_base[c + 0x760];
+    if (who != c || !ordinary || on_y || !was_steady) deflection = 0;
+    else if (fabsf(wrap(ty - ty0)) > fmaxf(.20f, dt * 3.5f)) {
+        deflection = 1; vy = 0;
+        lair_camera_approach(1);
+#ifdef LAIR_DEV
+        if (TUNE("flog", 0)) printf("[deflect] dt %.4f heading %.3f step %.3f bank %.3f\n", dt, yaw, wrap(ty - ty0), g_rf(c + 0x4F8));
+#endif
+    } else deflection *= expf(-dt / .27f);
+    was_steady = ordinary;
     if (who == c && steady) {
         const float coast = 2 / SM;
         if (held_y && !on_y) { ty = wrap(yaw + ry * coast); vy = 0; g_wf(c + 0x4F4, ty); }
@@ -165,18 +282,23 @@ void func_0017F63C(ppu_context* ctx)
     /* The ground and the top of the level: the nose comes round in time for the speed. (The game only limits the angle by the
      * height, which is too late for a fast dive.) Not while the player pushes on into a slam, where the game would do one, nor
      * with both triggers held to land. */
-    static float y0, sink, ground, rise; static bool rose; const float y = g_rf(g_r32(c + 0x80) + 0x34);          /* followed through every move, or the first frame after one would see a fall */
-    sink = who == c ? sink + (limit((y0 - y) / dt, 200) - sink) * (1 - expf(-dt * 20)) : 0; y0 = y;
-    if (who != c || !(steady || turned)) { rose = false; rise = 0; }
-    if (who == c && (steady || turned) && TUNE("guard", 1)) {
+    static float y0, sink, ground, rise; static bool rose;
+    const uint32_t geo = g_r32(c + 0x80);
+    const float y = geo ? g_rf(geo + 0x34) : y0;          /* followed through every move, or the first frame after one would see a fall */
+    sink = who == c && geo ? sink + (limit((y0 - y) / dt, 200) - sink) * (1 - expf(-dt * 20)) : 0; y0 = y;
+    if (who != c || !geo || !(steady || turned)) { rose = false; rise = 0; }
+    if (who == c && geo && (steady || turned) && TUNE("guard", 1)) {
         const float v = g_rf(c + 0xE0) > 30 ? g_rf(c + 0xE0) : 30;
         float low = 1e6f, slope = 0;                         /* the heights the game measured in this frame: here, and 50 units ahead */
-        const float g1 = g_rf(c + 0x1150), g2 = g_rf(c + 0x1184); const bool s1 = fabsf(y - g1 - g_rf(c + 0x1178)) < .1f, s2 = fabsf(y - g2 - g_rf(c + 0x1188)) < .1f;
-        if (s1 && y - g1 > -5) low = y - g1;                 /* (further above the dragon it is a bridge or a pillar, not the ground) */
+        const float g1 = g_rf(c + 0x1150), g2 = g_rf(c + 0x1184);
+        /* An overhead deck is not ground at either sample, nor part of a slope. */
+        const bool s1 = y - g1 > -5 && fabsf(y - g1 - g_rf(c + 0x1178)) < .1f;
+        const bool s2 = y - g2 > -5 && fabsf(y - g2 - g_rf(c + 0x1188)) < .1f;
+        if (s1) low = y - g1;
         if (s2 && y - g2 < low) low = y - g2;
         /* Rising ground: seen under the dragon, and ahead as long as it is a hill and not a wall or a bridge. */
         if (s1) { const float up = (g1 - ground) / dt; rise += ((rose && up > 0 && up < v ? up / v : 0) - rise) * (1 - expf(-dt * 10)); ground = g1; } rose = s1;
-        if (s1) slope = fminf(rise, .8f);
+        if (s1) slope = fminf(rise, .8f); else rise = 0;
         if (s1 && s2 && (g2 - g1) < 35) slope = fmaxf(slope, fminf(atanf((g2 - g1) / 50), .8f));
         const float W = TUNE("pullrate", 1.4f), clear = TUNE("clearance", 10), lead = TUNE("pulllead", .4f), top = g_rf(c + 0x8D4);
         auto most = [&](float room) { const float x = (room < 0 ? 0 : room) * W / v; return x < 1 ? acosf(1 - x) : 1.571f; };
@@ -184,8 +306,22 @@ void func_0017F63C(ppu_context* ctx)
         const bool slam = lair_stick.dive > .4f && tp > .52f && vm_base[c + 0x568] && !vm_base[c + 0x1180] && area && (g_r32(area + 0x760) & g_r32(c + 0x8E4) & 0x20);
         float want = tp;
         if (!slam && !(h.lt > .1f && h.rt > .1f)) {
-            const float room = low - clear - (sink > 0 ? sink : 0) * lead;                  /* too low: up again within a third of a second */
-            want = fminf(want, fmaxf(most(room) - slope - (room < 0 ? fminf(-room / (v * .35f), .35f) : 0), -.8f));
+            if (steady && !(h.held & (H_B | H_Y))) {
+                float steer = ty;
+                approach(&in, c, body, dt, want, steer, low);
+                if (steer != ty) { ty = steer; vy = wrap(ty - ty0) / dt; g_wf(c + 0x4F4, ty); }
+            }
+            const float room = low - clear - (sink > 0 ? sink : 0) * lead;
+            /* The circular pull-out limit has an infinite slope at zero
+             * clearance. Ease into a skim there so holding dive does not
+             * alternate between a steep dive and a hard pull-up. */
+            const float skim = fminf(most(room), fmaxf(0, room) / (v * TUNE("skim", .42f)));
+            want = fminf(want, fmaxf(skim - slope - (room < 0 ? fminf(-room / (v * .35f), .35f) : 0), -.8f));
+#ifdef LAIR_DEV
+            if (TUNE("flog", 0) >= 2)
+                printf("[ground] dt %.4f speed %.2f h %.2f ahead %.2f sink %.2f slope %.3f wish %.3f limit %.3f\n",
+                    dt, v, s1 ? y - g1 : -999.f, s2 ? y - g2 : -999.f, sink, slope, tp, want);
+#endif
         }
         if (top < 1e30f) want = fmaxf(want, -most(top - y - clear + (sink < 0 ? sink : 0) * lead));
         if (want != tp) { tp = tp0 + limit(want - tp0, (slope > .1f ? 2.8f : 2.2f) * dt); vp = (tp - tp0) / dt; g_wf(c + 0x4F0, tp); }
@@ -193,9 +329,11 @@ void func_0017F63C(ppu_context* ctx)
     held_p = on_p; held_y = on_y; tp0 = tp; ty0 = ty;
 
     /* (vp / SM: how far the body has to trail a moving target. Counted as an error it would make the turn too fast.) */
-    const float ep = wrap(tp + fabsf(roll) * BANK_PITCH - pitch), ey = wrap(ty - yaw), er = wrap(g_rf(c + 0x4F8) - roll);
+    const float bank = g_rf(c + 0x4F8), soften = ramp(deflection * 2);
+    const float ep = wrap(tp + fabsf(roll) * BANK_PITCH - pitch), ey = wrap(ty - yaw), er = wrap(bank * (1 - .55f * soften) - roll);
     float np = limit(vp + K * (ep - vp / SM), TUNE("pmax", 2.8f));
     float ny = limit(vy + K * (ey - vy / SM), TUNE("ymax", 4.0f));
+    if (soften > 0) ny = limit(ny, 4 - 2.3f * soften);
     np = rp + (np - rp) * S; ny = ry + (ny - ry) * S;
     /* The roll is a critically damped spring as well: it eases into the bank and out of it. Solved exactly, so that it is the
      * same at every frame rate; its speed goes on from the last frame's end unless a collision changed the roll. */

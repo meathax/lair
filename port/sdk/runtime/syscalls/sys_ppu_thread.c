@@ -43,6 +43,8 @@ static PPU_TLS int     s_exit_armed = 0;
 #define PPU_HOST_STACK_BYTES  PS3_GUEST_HOST_STACK_BYTES
 
 #ifdef _WIN32
+#include <avrt.h>
+#pragma comment(lib, "avrt.lib")
 #include <process.h>   /* _beginthreadex: CRT-aware thread creation (raw CreateThread
                         * leaves per-thread CRT state uninit -> buffered fread() silently
                         * returns 0 on those threads). */
@@ -217,13 +219,59 @@ static void wait_first_block(const ppu_thread_info* t, uint64_t tid)
  * Host thread entry point
  * -----------------------------------------------------------------------*/
 #ifdef _WIN32
+/* Apply both guest and title priorities on the worker. The creator used
+ * to race the named override by applying ABOVE_NORMAL after _beginthreadex. */
+static HANDLE ppu_windows_qos(const char* name, int32_t priority, uint64_t tid)
+{
+    const char* audio = getenv("PPU_QOS_AUDIO");
+    const char* list = getenv("PPU_QOS_INTERACTIVE");
+    int boost = audio && *audio && !strcmp(name, audio);
+    if (boost) {
+        /* One exact name for the ring producer. Keep it below the host
+         * mixer's Pro Audio task, with a normal Win32 priority fallback. */
+        const char* e = getenv("AUDIO_MMCSS");
+        DWORD index = 0;
+        HANDLE mm = (e && e[0] == '0') ? NULL : AvSetMmThreadCharacteristicsW(L"Audio", &index);
+        if (mm) {
+            fprintf(stderr, "[THREAD %llu] \"%s\" runs at MMCSS Audio\n",
+                    (unsigned long long)tid, name);
+            return mm;
+        }
+    }
+    while (!boost && list && *list) {
+        const char* end = strchr(list, ',');
+        const size_t n = end ? (size_t)(end - list) : strlen(list);
+        boost = n && strncmp(name, list, n) == 0;
+        list = end ? end + 1 : NULL;
+    }
+    if (boost) {
+        if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
+            fprintf(stderr, "[THREAD %llu] \"%s\" runs at THREAD_PRIORITY_HIGHEST\n",
+                    (unsigned long long)tid, name);
+    } else if (priority < 256) {
+        /* Other guest audio and I/O pollers (0 is highest, 3071 lowest). */
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    return NULL;
+}
+
 static DWORD WINAPI ppu_host_thread_proc(LPVOID param)
 #else
 static void* ppu_host_thread_proc(void* param)
 #endif
 {
     ppu_thread_info* info = (ppu_thread_info*)param;
+#ifdef _WIN32
+    /* Guest rename and set_priority can run as soon as Create returns. */
+    char name[sizeof(info->name)];
+    table_lock();
+    memcpy(name, info->name, sizeof name);
+    int32_t priority = info->priority;
+    table_unlock();
+    ps3_thread_name("ppu %s", name);
+#else
     ps3_thread_name("ppu %s", info->name);
+#endif
 
 #ifdef _WIN32
     /* Reserve stack for the STACK_OVERFLOW handler, same as main() does for the
@@ -269,25 +317,10 @@ static void* ppu_host_thread_proc(void* param)
           list = end ? end + 1 : NULL;
       } }
 #elif defined(_WIN32)
-    /* The same, with Windows priorities: THREAD_PRIORITY_HIGHEST puts the
-     * sound driver's threads ahead of the game's heavy ones in the scheduler,
-     * as user-interactive QoS does on macOS. The name goes to the thread
-     * description, which the VS profiler, WPA and Superluminal show. */
+    HANDLE mm_audio = ppu_windows_qos(name, priority, info->ctx.thread_id);
     { wchar_t wname[64];
-      if (MultiByteToWideChar(CP_UTF8, 0, info->name, -1, wname, 64) > 0)
+      if (MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 64) > 0)
           SetThreadDescription(GetCurrentThread(), wname); }
-    { const char* list = getenv("PPU_QOS_INTERACTIVE");
-      while (list && *list) {
-          const char* end = strchr(list, ',');
-          const size_t n = end ? (size_t)(end - list) : strlen(list);
-          if (n && strncmp(info->name, list, n) == 0) {
-              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-              fprintf(stderr, "[THREAD %llu] \"%s\" runs at THREAD_PRIORITY_HIGHEST\n",
-                      (unsigned long long)info->ctx.thread_id, info->name);
-              break;
-          }
-          list = end ? end + 1 : NULL;
-      } }
 #endif
 
     fprintf(stderr, "[THREAD %llu] host thread started, entry=0x%08llX hosttid=%lu\n",
@@ -331,6 +364,9 @@ static void* ppu_host_thread_proc(void* param)
                 (unsigned long long)info->ctx.thread_id);
     }
 
+#ifdef _WIN32
+    if (mm_audio) AvRevertMmThreadCharacteristics(mm_audio);
+#endif
     ps3_tprof_thread_exit();
     /* Mark as finished -- where that is still this code's to do. A thread
      * that ended in sys_ppu_thread_exit was stamped FINISHED there, with the
@@ -746,15 +782,6 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EAGAIN;
     }
     if (_gate_this && g_gate_n < 256) g_gate_pending[g_gate_n++] = t->host_thread;
-    /* The guest's top priorities (0 is highest, 3071 lowest) are its audio and
-     * I/O pollers. At normal host priority they wake late under a busy frame:
-     * The Simpsons Arcade Game's music thread (prio 0) polls the audio read
-     * index every 2.5 ms and misses a 5.3 ms block whenever it is delayed, and
-     * each miss is an audible gap. A mild boost, not TIME_CRITICAL: these
-     * threads sleep between polls.
-     * ponytail: two host levels only; map the full range if a title needs it. */
-    if (priority < 256)
-        SetThreadPriority(t->host_thread, THREAD_PRIORITY_ABOVE_NORMAL);
 #else
     /* Same reservation, for the same reason. This is the HOST stack the
      * recompiled C frames run on, not the guest stack (allocated above out of

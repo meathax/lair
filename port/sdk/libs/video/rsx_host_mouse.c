@@ -18,7 +18,9 @@ void rsx_host_window_on_close(int (*ask)(void)) { s_on_close = ask; }
 
 #define MSG_APPLY (WM_APP + 0x2D3)   /* the capture request changed: apply it on the window's thread */
 
-static HWND s_hwnd;
+static HWND volatile s_hwnd;
+static HWND volatile s_raw_hwnd;
+static HANDLE s_raw_thread;
 static volatile LONG s_want;       /* the port asked for the cursor */
 static volatile LONG s_held;       /* and has it: the window is in front */
 static volatile LONG s_dx, s_dy, s_wheel;
@@ -60,12 +62,23 @@ static void mouse_apply(HWND hwnd)
         }
         InterlockedExchange(&s_held, 1);
     } else {
-        if (s_held) ClipCursor(NULL);
-        InterlockedExchange(&s_held, 0);
+        const LONG was_held = InterlockedExchange(&s_held, 0);
+        if (was_held) ClipCursor(NULL);
+        if (GetForegroundWindow() == hwnd && !IsIconic(hwnd)) {
+            POINT pt; RECT rc;
+            if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &rc) && PtInRect(&rc, pt))
+                SetCursor(s_hide ? NULL : LoadCursor(NULL, IDC_ARROW));
+        }
     }
 }
 
-void rsx_host_mouse_hide(int on) { InterlockedExchange(&s_hide, on ? 1 : 0); }
+void rsx_host_mouse_hide(int on)
+{
+    const LONG v = on ? 1 : 0;
+    if (InterlockedExchange(&s_hide, v) == v) return;
+    HWND w = (HWND)InterlockedCompareExchangePointer((PVOID volatile*)&s_hwnd, NULL, NULL);
+    if (w) PostMessageA(w, MSG_APPLY, 0, 0);
+}
 
 /* Count one event of the mouse. 1 when a button was let go while the cursor
  * is asked for and not held: mouse_apply may take it now (the click that
@@ -106,7 +119,10 @@ static int raw_register(HWND target, DWORD flags)
 static int s_raw;   /* the thread has the mouse */
 static LRESULT CALLBACK raw_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_INPUT && raw_input((HRAWINPUT)lp)) PostMessageA(s_hwnd, MSG_APPLY, 0, 0);
+    if (msg == WM_INPUT && raw_input((HRAWINPUT)lp)) {
+        HWND w = (HWND)InterlockedCompareExchangePointer((PVOID volatile*)&s_hwnd, NULL, NULL);
+        if (w) PostMessageA(w, MSG_APPLY, 0, 0);
+    }
     return DefWindowProcA(hwnd, msg, wp, lp);   /* (a WM_INPUT's cleanup too) */
 }
 static DWORD WINAPI raw_thread(LPVOID ready)
@@ -121,25 +137,45 @@ static DWORD WINAPI raw_thread(LPVOID ready)
      * cursor is held is counted. */
     const int ok = w && raw_register(w, RIDEV_INPUTSINK);
     s_raw = ok;
+    if (ok) InterlockedExchangePointer((PVOID volatile*)&s_raw_hwnd, w);
     SetEvent((HANDLE)ready);
     if (!ok) { if (w) DestroyWindow(w); return 0; }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     MSG m;
     while (GetMessageA(&m, NULL, 0, 0) > 0) DispatchMessageA(&m);
+    InterlockedExchangePointer((PVOID volatile*)&s_raw_hwnd, NULL);
+    DestroyWindow(w);
     return 0;
 }
 
 void rsx_host_mouse_attach(void* hwnd)
 {
-    s_hwnd = (HWND)hwnd;
+    InterlockedExchangePointer((PVOID volatile*)&s_hwnd, hwnd);
     if (!s_raw) {
         HANDLE ready = CreateEventA(NULL, TRUE, FALSE, NULL);
         HANDLE t = ready ? CreateThread(NULL, 0, raw_thread, ready, 0, NULL) : NULL;
-        if (t) { WaitForSingleObject(ready, INFINITE); CloseHandle(t); }
+        if (t) {
+            WaitForSingleObject(ready, INFINITE);
+            if (s_raw) s_raw_thread = t; else CloseHandle(t);
+        }
         if (ready) CloseHandle(ready);
-        if (!s_raw) raw_register(s_hwnd, 0);   /* to the window itself, then (WM_INPUT below) */
+        if (!s_raw) raw_register((HWND)hwnd, 0);   /* to the window itself, then (WM_INPUT below) */
     }
-    mouse_apply(s_hwnd);
+    mouse_apply((HWND)hwnd);
+}
+
+void rsx_host_mouse_detach(void)
+{
+    InterlockedExchangePointer((PVOID volatile*)&s_hwnd, NULL);
+    if (s_held) { ClipCursor(NULL); InterlockedExchange(&s_held, 0); }
+    HWND rw = (HWND)InterlockedExchangePointer((PVOID volatile*)&s_raw_hwnd, NULL);
+    if (rw) PostMessageA(rw, WM_QUIT, 0, 0);
+    if (s_raw_thread) {
+        WaitForSingleObject(s_raw_thread, 2000);
+        CloseHandle(s_raw_thread);
+        s_raw_thread = NULL;
+    }
+    s_raw = 0;
 }
 
 int rsx_host_mouse_message(void* hwnd_, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* result)
@@ -175,7 +211,12 @@ int rsx_host_mouse_message(void* hwnd_, unsigned msg, uintptr_t wp, intptr_t lp,
         InterlockedExchange(&s_frame_click, 0);
         mouse_apply(hwnd);
         return 0;
+    case WM_MOUSEWHEEL:
+        if (!s_held) InterlockedExchangeAdd(&s_wheel, GET_WHEEL_DELTA_WPARAM(wp));
+        return 0;
     case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP:
     case WM_ACTIVATE:
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
@@ -210,7 +251,8 @@ int rsx_host_mouse_message(void* hwnd_, unsigned msg, uintptr_t wp, intptr_t lp,
 void rsx_host_mouse_capture(int on)
 {
     if (InterlockedExchange(&s_want, on ? 1 : 0) == (on ? 1 : 0)) return;
-    if (s_hwnd) PostMessageA(s_hwnd, MSG_APPLY, 0, 0);
+    HWND w = (HWND)InterlockedCompareExchangePointer((PVOID volatile*)&s_hwnd, NULL, NULL);
+    if (w) PostMessageA(w, MSG_APPLY, 0, 0);
 }
 
 int rsx_host_mouse_captured(void) { return (int)s_held; }
@@ -249,6 +291,7 @@ void rsx_host_mouse_take_motion(int* dx, int* dy) { *dx = 0; *dy = 0; }
 int rsx_host_mouse_take_wheel(void) { return 0; }
 void rsx_host_window_escape_closes(int on) { (void)on; }
 void rsx_host_mouse_attach(void* hwnd) { (void)hwnd; }
+void rsx_host_mouse_detach(void) {}
 int rsx_host_mouse_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* result)
 {
     (void)hwnd; (void)msg; (void)wp; (void)lp; (void)result;

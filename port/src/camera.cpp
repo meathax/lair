@@ -9,6 +9,7 @@
 #include "settings.h"
 #include "host_input.h"
 #include "camera.h"
+#include "flight_motion.h"
 #include "lockon.h"
 #include "tune.h"
 #include <windows.h>
@@ -21,12 +22,6 @@ void func_002C25D8_lifted(ppu_context* ctx);
 void func_0019E384_lifted(ppu_context* ctx);
 
 static const float PI = 3.14159265f;
-struct V3 { float x, y, z; };
-static V3 operator+(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
-static V3 operator-(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
-static V3 operator*(V3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
-static float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static float len(V3 a) { return sqrtf(dot(a, a)); }
 static V3 g_v3(uint32_t ea) { return { g_rf(ea), g_rf(ea + 4), g_rf(ea + 8) }; }
 static void g_put(uint32_t ea, V3 v) { g_wf(ea, v.x); g_wf(ea + 4, v.y); g_wf(ea + 8, v.z); }
 static float wrap(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
@@ -51,13 +46,29 @@ struct Follow {
 static struct {
     uint32_t ctl; ULONGLONG seen, drawn; float dt;
     uint32_t cam; uint8_t kept[0x60]; float kept_fov;                  /* the game's own values while ours are in their place */
-    bool on; Follow push, kick, close, ahead_y, ahead_p; float was_v, calm_for; Follow yaw, pitch, roll, dist, high, reach, share, fov, look_y, look_p, turn_y, turn_p, body[3]; float was_y, was_p, rate_y, rate_p, idle, free_for, inside; V3 at, eye, see;
-    bool lock, unwind; Follow lead; float was_b, round; Follow lock_y, lock_p; float flick_x, flick_y; bool flick_ready;
+    bool on; Follow push, kick, close, ahead_y, ahead_p; float was_v, calm_for; Follow yaw, pitch, roll, dist, high, reach, share, fov, look_y, look_p, turn_y, turn_p, body[3]; float was_y, was_p, rate_y, rate_p, idle, free_for, impact; V3 at, eye, see;
+    bool lock, unwind; Follow lead, rise; float was_b, was_e, round; Follow lock_y, lock_p; float flick_x, flick_y; bool flick_ready;
+    float view_fov, view_bank, centre_for, avoid; uint64_t tracking, centre_target;
+    bool centre_down; uint8_t centre_press;
 } s;
+static struct { V3 at; uint32_t node; ULONGLONG seen, asked, sought; } s_objective;
 static struct { bool on; float y, p, dy, dp; ULONGLONG at; } s_aim;           /* mouse flight: where the player looks, absolute */
 static volatile LONG s_recentre;
 
 uint32_t lair_flight_controller(void) { return s.ctl && GetTickCount64() - s.seen < 2000 ? s.ctl : 0; }
+float lair_camera_bank(void) { return lair_set[S_CAMERA] && s.on ? s.view_bank : 0; }
+extern "C" float rsx_present_window_aspect(void);
+void lair_camera_bounds(float& width, float& height)
+{
+    const uint32_t c = lair_flight_controller(), cam = c ? g_r32(c + 0xF84) : 0;
+    const float v = lair_set[S_CAMERA] && s.on ? s.view_fov : cam ? g_rf(cam + 0x148) : 0;
+    /* Same vertical angle and widening as the perspective pass in picture.cpp. */
+    const float half = PI / 360, wide = 16.f / 9;
+    const float aspect = lair_set[S_ASPECT] ? rsx_present_window_aspect() : wide;
+    height = tanf((v > 5 && v < 150 ? v : 32.5f) * half) *
+             tanf((54.8f + lair_set[S_FOV]) * half) / tanf(54.8f * half);
+    width = height * (aspect > wide + .02f ? fminf(4, aspect) : wide);
+}
 bool lair_camera_view(float at[3], float ahead[3])
 {
     if (!lair_set[S_CAMERA]) {                        /* the game's own */
@@ -74,6 +85,9 @@ void lair_flight_seen(uint32_t c)
 #ifdef LAIR_DEV
     if (TUNE("clog", 0) == 2 && s.on) { static int n; static float m; const float d = len(g_v3(g_r32(c + 0x80) + 0x30) - s.at); if (d > m) m = d; if (++n % 100 == 0) { printf("[camera] the dragon moved %.3f after the camera looked, at most, dt %.1f\n", m, s.dt * 1000); fflush(stdout); m = 0; } }
 #endif
+    if (s.ctl != c) {
+        lair_lock_reset(); s_objective = {}; s.on = false; s_aim = {}; s.avoid = 0;
+    }
     s.ctl = c; s.seen = GetTickCount64();
 }
 
@@ -83,9 +97,12 @@ static float s_tail, s_brake; static ULONGLONG s_brake_at;
 float lair_camera_brake(void) { return GetTickCount64() - s_brake_at < 100 ? s_brake : 0; }
 bool lair_camera_steer(float* turn, float* pitch)
 {
+    s_brake = 0;
     if (!lair_set[S_CONTROLS]) { s_aim.on = false; s_tail = 0; return false; }
     HostPad h; lair_host_pad_peek(&h); if (lair_ui_open || h.menu_input) { h.lx = h.ly = h.rx = h.ry = 0; h.held = 0; }
-    const uint32_t state = s.ctl ? g_r32(s.ctl + 0x574) : 99; const float dt = clampf(s.dt, .001f, .1f), push = sqrtf(h.lx * h.lx + h.ly * h.ly);
+    const uint32_t ctl = lair_flight_controller();
+    const uint32_t state = ctl ? g_r32(ctl + 0x574) : 99; const float dt = clampf(s.dt, .001f, .1f), push = sqrtf(h.lx * h.lx + h.ly * h.ly);
+    s.avoid *= expf(-dt / .26f);
     const bool keys = push > .05f, free_ = state == 0 || state == 3 || state == 6 || state == 7;                 /* 7: a dive steeper than 35 degrees */
     float t[3]; const bool target = lair_lock_target(t);
     /* A flick: the next target that way. A stick that was out already when the lock began is not one. */
@@ -94,11 +111,17 @@ bool lair_camera_steer(float* turn, float* pitch)
     /* Locked on, the dragon turns towards the target; the player's push is added, and the more he pushes the less the help
      * does. Close by it flies straight on, past the target, and comes round again; it does not dive into the ground. */
     static struct { bool on, beside; float help, turn, pitch, track, was, lead, fire, side; } a;
-    if (lair_set[S_LOCK_STEER] && lair_flight_controller() && free_ && target) {
+    const uint32_t geo = ctl ? g_r32(ctl + 0x80) : 0;
+    const uint32_t grip = ctl ? g_r32(ctl + 0xCCC) : 0;
+    if (lair_set[S_LOCK_STEER] && ctl && geo && free_ && target && (!grip || grip == 6) &&
+        !vm_base[ctl + 0x5A0] && !vm_base[ctl + 0x760] && !lair_ui_open && !h.menu_input) {
         auto smooth = [](float x) { x = clampf(x, 0, 1); return x * x * (3 - 2 * x); };
-        const V3 d = V3{ t[0], t[1], t[2] } - g_v3(g_r32(s.ctl + 0x80) + 0x30); const float n = len(d) + .01f, yaw = g_rf(s.ctl + 0x94), nose = g_rf(s.ctl + 0x90), speed = g_rf(s.ctl + 0xE0);
+        const V3 d = V3{ t[0], t[1], t[2] } - g_v3(geo + 0x30); const float n = len(d) + .01f, yaw = g_rf(ctl + 0x94), nose = g_rf(ctl + 0x90), speed = g_rf(ctl + 0xE0);
         const float bearing = atan2f(d.x, d.z), off = wrap(bearing - yaw), near_ = smooth((n - TUNE("locknear", 45)) / 45);
-        if (!a.on) { a = {}; a.on = true; a.was = bearing; a.track = near_; s_tail = 0; }
+        static uint64_t tracking;
+        if (!a.on || tracking != lair_lock_key()) {
+            tracking = lair_lock_key(); a = {}; a.on = true; a.was = bearing; a.track = near_; s_tail = s_brake = 0;
+        }
         s_aim.on = false; const float step = wrap(bearing - a.was); a.was = bearing;                       /* how fast the target moves across */
         if (fabsf(step) < .3f) a.lead += (clampf(step / dt, -2, 2) - a.lead) * (1 - expf(-dt / .1f));
         a.fire += ((h.held & H_X ? 1 : 0) - a.fire) * (1 - expf(-dt / .1f));
@@ -114,12 +137,19 @@ bool lair_camera_steer(float* turn, float* pitch)
         const float gn = clampf(-(gp - nose) * k, -.8f, .8f) * a.track + clampf(nose * 1.5f, -.5f, .5f) * (1 - a.track), f = 1 - expf(-dt / .06f);
         a.turn += (gt - a.turn) * f; a.pitch += (gn - a.pitch) * f;
         float want = 1 - smooth((push - .08f) / .42f); want = fmaxf(want, .25f * a.fire * (1 - smooth((push - .6f) / .3f)));
-        a.help += (want - a.help) * (1 - expf(-dt / (want < a.help ? .08f : .3f)));
+        a.help += (want - a.help) * (1 - expf(-dt / (want < a.help ? .04f : .3f)));
+        a.help = fminf(a.help, 1 - smooth((push - .35f) / .4f));   /* a firm correction wins on this very tick */
+        /* Don't keep steering into the obstacle the body just avoided.
+         * Only the automatic contribution fades, never the player's input. */
+        a.help = fminf(a.help, 1 - ramp(s.avoid * 2));
         if (tail && a.help > .5f) { s_brake = clampf((s_tail - .7f) * 3, 0, 1) * clampf((speed - 55) / 25, 0, 1); s_brake_at = GetTickCount64(); }
         *turn = clampf(*turn + a.turn * a.help, -1, 1); *pitch = clampf(*pitch + a.pitch * a.help, -1, 1);
         return a.help > .05f;
     }
     a.on = false; s_tail = 0;
+    /* While locked, a mouse swipe belongs only to target selection. Without
+     * this, it steered towards the enemy even with Lock-On Steering off. */
+    if (s.on && s.lock) { s_aim.on = false; return false; }
     /* Mouse flight goes on after a dash or a dodge, and eases back in. After a half turn the old aim lies behind: it flies straight
      * on until the mouse moves. A stall or a pause does not end it: then the view is old, but still ours. */
     static float back = 1; const bool move = (state >= 0xA && state <= 0xD) || state == 0x12 || state == 0x13;
@@ -136,8 +166,13 @@ bool lair_camera_steer(float* turn, float* pitch)
 
 static void restore(void) { if (s.cam) { memcpy(vm_base + s.cam + 0x160, s.kept, sizeof s.kept); g_wf(s.cam + 0x148, s.kept_fov); s.cam = 0; } }
 
-/* func_002189FC(HUD's arrow): it points to the nearest objective, which is kept at +0x50 (0 = there is none). */
-static struct { V3 at; ULONGLONG seen; } s_objective;
+/* func_002189FC(HUD's arrow): the nearest objective is at +0x54. The arrow
+ * may change every frame. Keep the chosen one steady during a held look. */
+uint32_t lair_camera_objective()
+{
+    const auto& o = s_objective;
+    return s.on && lair_set[S_CAMERA] && o.sought && GetTickCount64() - o.sought < 180 ? o.node : 0;
+}
 void func_002189FC_lifted(ppu_context*);
 void func_002189FC(ppu_context* ctx)
 {
@@ -149,7 +184,9 @@ void func_002189FC(ppu_context* ctx)
     if (o != was || t - last > 1000) { const V3 p = node ? g_v3(node + 0xA0) : V3{}; printf("[arrow] t %llu after %llu ms: objective %08X, node %08X at %.0f %.0f %.0f\n", t % 1000000, t - last, o, node, p.x, p.y, p.z); was = o; }
     last = t;
 #endif
-    if (node) { s_objective.at = g_v3(node + 0xA0); s_objective.seen = GetTickCount64(); }
+    if (node && (!lair_camera_objective() || node == s_objective.node)) {
+        s_objective.node = node; s_objective.at = g_v3(node + 0xA0); s_objective.seen = GetTickCount64();
+    }
 }
 
 /* The arrow is only worked out while it shows. Asked for with the button, the nearest objective is looked up in the same
@@ -157,15 +194,20 @@ void func_002189FC(ppu_context* ctx)
 void func_002DB778(ppu_context*); void func_0044C1FC(ppu_context*);
 static void find_objective(const ppu_context* ctx)
 {
-    static ULONGLONG asked; const ULONGLONG now = GetTickCount64(); if (now - asked < 250) return; asked = now;
+    const ULONGLONG now = GetTickCount64(); if (now - s_objective.asked < 250) return; s_objective.asked = now;
     const uint32_t manager = g_r32(g_r32(0xB529AC - 0x7FE0)); if (!manager) return;
     GuestCall c(ctx); const uint32_t array = (uint32_t)c.gpr[1] - 0x100; c.gpr[1] -= 0x400;
     g_w32(array, 0); g_w32(array + 4, 0); g_w32(array + 8, 0); g_w32(array + 12, 0x10);
     c.gpr[3] = manager; c.gpr[4] = 0; c.gpr[5] = array; c.gpr[6] = 2; func_002DB778(&c);
     const uint32_t list = g_r32(array), n = g_r32(array + 4); float best = 1e30f;
+    const uint32_t keep = lair_camera_objective();
     for (uint32_t i = 0; i < n && i < 64; i++) {
         const uint32_t o = g_r32(list + i * 4), node = o ? g_r32(o + 8) : 0; if (!node) continue;
-        const V3 at = g_v3(node + 0xA0); const float d = len(at - s.at); if (d < best) { best = d; s_objective.at = at; s_objective.seen = now; }
+        const V3 at = g_v3(node + 0xA0); const float d = len(at - s.at);
+        if (d < best || node == keep) {
+            best = d; s_objective.at = at; s_objective.seen = now; s_objective.node = node;
+            if (node == keep) break;
+        }
     }
 #ifdef LAIR_DEV
     printf("[objective] %u in the list, nearest %.0f away\n", n, n ? best : 0); fflush(stdout);
@@ -178,7 +220,8 @@ static void find_objective(const ppu_context* ctx)
 static void look(const ppu_context* ctx, float dt, bool about, V3 goal)
 {
     HostPad h; lair_host_pad_peek(&h); float mx, my; lair_host_mouse(&mx, &my);
-    if (lair_ui_open) h.rx = h.ry = mx = my = 0;
+    const bool blocked = lair_ui_open || h.menu_input || (h.held & H_L3);
+    if (lair_ui_open || h.menu_input) h.rx = h.ry = mx = my = 0;
     if (about && lair_set[S_CONTROLS] && lair_set[S_MOUSE_STEER]) mx = my = 0;          /* mouse flight: the hand never quite rests, and would hold up the swing round with the half turn */
     const float count = lair_set[S_MOUSE_SPEED] / 100.0f * .0022f; mx *= count; my *= count;
     const float speed = lair_set[S_LOOK_SPEED] / 100.0f, inv = lair_set[S_INVERT_LOOK] ? -1.0f : 1.0f;
@@ -186,28 +229,70 @@ static void look(const ppu_context* ctx, float dt, bool about, V3 goal)
     s.rate_y += (h.rx * speed * TUNE("looky", 3.3f) - s.rate_y) * ease;
     s.rate_p += (h.ry * speed * inv * TUNE("lookp", 2.0f) - s.rate_p) * ease;
     const float dy = -s.rate_y * dt - mx, dp = s.rate_p * dt + my * inv;
-    static ULONGLONG r3; static bool was3; const bool now3 = (h.held & (H_R3 | H_L3)) == H_R3;               /* a tap of R3: back behind the dragon */
-    if (now3 && !was3) r3 = GetTickCount64(); if (!now3 && was3 && !h.menu_input && GetTickCount64() - r3 < 300) s_recentre = 1; was3 = now3;
-    s_aim.dy = -mx; s_aim.dp = my * inv; const bool centre = InterlockedExchange(&s_recentre, 0) != 0;               /* (asked for while locked on: forgotten) */
+    float t[3];
+    const bool tracking = lair_lock_target(t) && lair_set[S_LOCK_VIEW] && !about;
+    /* R3 is a contextual camera action. Remember a tap even between frames,
+     * but never carry it across a menu, a settings chord or a change of lock. */
+    const bool now3 = !blocked && (h.held & H_R3);
+    const bool pressed = h.presses[9] != s.centre_press; s.centre_press = h.presses[9];
+    const uint64_t key = tracking ? lair_lock_key() : 0;
+    if (!s.centre_down && (now3 || pressed)) { s.centre_for = 0; s.centre_target = key; }
+    const bool tap = !blocked && !now3 && (s.centre_down || pressed) && s.centre_for < .3f && s.centre_target == key;
+    s.centre_down = now3;
+    if (now3) s.centre_for += dt;
+    const bool held = now3 && s.centre_for >= .3f;
+    const bool centre = InterlockedExchange(&s_recentre, 0) != 0 || tap;
+    s_aim.dy = -mx; s_aim.dp = my * inv;
     const float top = -1.15f - s.pitch.v, bottom = 1.3f - s.pitch.v;        /* the view's own limits: nothing is stored beyond them, so the stick always answers */
-    float t[3];                                                        /* locked on: the target stays in the picture, just above the dragon */
-    if (lair_lock_target(t) && lair_set[S_LOCK_VIEW] && !about) {
-        const V3 d = V3{ t[0], t[1], t[2] } - (s.at + V3{ 0, 5, 0 }); const float n = len(d) + .01f, by = atan2f(d.x, d.z);
-        if (!s.lock) { s.lock = true; s.lock_y.set(wrap(s.yaw.v + s.look_y.v)); s.lock_p.set(s.pitch.v + s.look_p.v); s.flick_x = s.flick_y = 0; s.flick_ready = false; s.was_b = by; s.lead.set(0); }
-        /* Aimed as far ahead of a moving target as the spring would trail it; close by, where the direction races round, not ahead
-         * and slower: the target passes and the view follows it round instead of stopping or whipping. */
-        const float step = wrap(by - s.was_b); s.was_b = by; if (fabsf(step) < .5f) s.lead.to(clampf(step / dt, -3, 3), .1f, dt);
-        float k = clampf((n - 30) / 60, 0, 1); k = k * k * (3 - 2 * k);
-        const float tm = TUNE("lockview", .35f), most = TUNE("lockturn", 2.6f) * clampf((n - 20) / 50, .25f, 1);
-        s.lock_y.to(by + s.lead.v * TUNE("lockahead2", .28f) * k, tm, dt, true, most); s.lock_p.to(clampf(-asinf(clampf(d.y / n, -1, 1)) + TUNE("lockdown", .09f), -.9f, .9f), tm, dt, false, most);
+    if (tracking) {
+        if (tap && lair_set[S_CONTROLS]) lair_lock_cycle();
+        const bool peek = held && s.centre_target == key && lair_set[S_CONTROLS];
+        const V3 d = V3{ t[0], t[1], t[2] } - s.at;
+        const float n = len(d), flat = hypotf(d.x, d.z), elevation = -atan2f(d.y, flat);
+        if (!s.lock || s.tracking != lair_lock_key()) {
+            s.lock = true; s.tracking = lair_lock_key();
+            s.lock_y.set(wrap(s.yaw.v + s.look_y.v)); s.lock_p.set(s.pitch.v + s.look_p.v);
+            s.flick_x = s.flick_y = 0; s.flick_ready = false;
+            s.was_b = flat > 5 ? atan2f(d.x, d.z) : s.lock_y.v; s.was_e = elevation;
+            s.lead.set(0); s.rise.set(0);
+        }
+        /* Looking straight down at a passing ship, a few inches of sideways
+         * motion can flip the bearing by 180 degrees. Hold the horizon until
+         * the target is clear and follow elevation independently. */
+        const float bearing = flat > 4 ? atan2f(d.x, d.z) : s.was_b;
+        const float step = wrap(bearing - s.was_b), climb = elevation - s.was_e;
+        s.was_b = bearing; s.was_e = elevation;
+        const float clear = ramp((flat - 4) / 24);
+        const float by = wrap(s.lock_y.v + wrap(bearing - s.lock_y.v) * clear);
+        auto predict = [dt](Follow& v, float change, float cap) {
+            const float rate = change / dt;
+            if (fabsf(change) > .45f || rate * v.v < 0) v.set(0);
+            v.to(fabsf(change) > .45f ? 0 : clampf(rate, -cap, cap), .1f, dt);
+            return clampf(v.v * TUNE("lockahead2", .24f), -.23f, .23f);
+        };
+        const float k = ramp((n - 30) / 60);
+        const float yaw_lead = predict(s.lead, step, 3) * k * clear;
+        const float pitch_lead = predict(s.rise, climb, 1.5f) * k;
+        /* The eye is above and behind the dragon. Compensate for this at
+         * short range so the mark clears the saddle, even at a long zoom. */
+        const float above = TUNE("lockdown", .065f);
+        const float lift = asinf(clampf((s.high.v * cosf(above) + s.dist.v * sinf(above)) / fmaxf(n, 1), 0, .23f));
+        const float tm = TUNE("lockview", .28f), most = TUNE("lockturn", 2.6f) * clampf((n - 20) / 50, .25f, 1);
+        s.lock_y.to(peek ? s.yaw.v : by + yaw_lead, tm, dt, true, peek ? 3.6f : most);
+        s.lock_p.to(peek ? s.pitch.v : clampf(elevation + above + lift + pitch_lead, -1.1f, 1.2f), tm, dt, false, peek ? 3 : fmaxf(1.4f, most));
         s.look_y.set(wrap(s.lock_y.v - s.yaw.v)); s.look_p.set(s.lock_p.v - s.pitch.v); s.idle = 0; s_aim.y = s.lock_y.v; s_aim.p = s.lock_p.v;
+        s.rate_y = s.rate_p = s_aim.dy = s_aim.dp = 0;
+        s_aim.on = false;
         s.look_y.speed = s.lock_y.speed - s.yaw.speed; s.look_p.speed = s.lock_p.speed - s.pitch.speed;              /* let go in mid-swing, the view runs out instead of stopping dead */
-        s.flick_x += mx; s.flick_y -= my; const float fade = expf(-dt / .12f); s.flick_x *= fade; s.flick_y *= fade;
-        const float swipe = fabsf(s.flick_x) + fabsf(s.flick_y);              /* one swipe, one target: the next counts once the mouse has nearly stopped */
+        const float fade = expf(-dt / .12f), gain = .12f * (1 - fade) / dt;
+        s.flick_x = s.flick_x * fade + mx * gain;
+        s.flick_y = s.flick_y * fade - my * gain;
+        const float swipe = hypotf(s.flick_x, s.flick_y);    /* same threshold for diagonals and across frame rates */
         if (!s.flick_ready) s.flick_ready = swipe < .08f; else if (swipe > TUNE("flick", .22f)) { lair_lock_flick(s.flick_x, s.flick_y); s.flick_ready = false; }
         return;
     }
-    if (s.lock) { s.lock = false; s.idle = .6f; s.unwind = true; }                          /* the player did not turn the view there: it comes back whatever the setting says */
+    if (s.lock) { s.lock = false; s.idle = 1.15f; s.unwind = true; }
+    if (centre) { s_aim = {}; s.rate_y = s.rate_p = 0; }
     if (lair_camera_steers()) {                                        /* the view is where the mouse put it, whatever the dragon does */
         s_aim.y = wrap(s.was_y + clampf(wrap(s_aim.y + dy - s.was_y), -1.4f, 1.4f)); s_aim.p = clampf(s_aim.p + dp, -1.2f, 1.2f);
         s.look_y.set(wrap(s_aim.y - s.yaw.v)); s.look_p.set(s_aim.p - s.pitch.v); s.idle = 0; return;
@@ -217,19 +302,23 @@ static void look(const ppu_context* ctx, float dt, bool about, V3 goal)
     s.idle = used ? 0 : s.idle + dt; if (!lair_set[S_LOOK_BACK] && s.idle < 50 && !s.unwind) s.idle = 0;
     s.look_y.v = about ? s.look_y.v + dy : wrap(s.look_y.v + dy); s.look_p.v = clampf(s.look_p.v + dp, top, bottom);
     if (centre) s.idle = 100;
-    if (now3 && !used && GetTickCount64() - r3 > 300) {                /* held: over to the objective. The game itself just looks back, which stays for when there is none */
+    if (used) s_objective.sought = 0;
+    if (held && !s.centre_target && !used && !about) {
         find_objective(ctx);
-        if (GetTickCount64() - s_objective.seen < 1000) { const V3 d = s_objective.at - (s.at + V3{ 0, 5, 0 }); goal = d * (1 / (len(d) + .01f)); goal.y -= TUNE("goaldown", .09f); }
-        const float t = TUNE("goaltime", .35f), gy = wrap(atan2f(goal.x, goal.z) - s.yaw.v), gp = clampf(-asinf(clampf(goal.y, -1, 1)) - s.pitch.v, top, bottom), most = TUNE("goalturn", 3.2f);
-        s.look_y.to(gy, t, dt, true, most); s.look_p.to(gp, t, dt, false, most); s.idle = 60; return;
+        if (s_objective.node && GetTickCount64() - s_objective.seen < 750) {
+            s_objective.sought = GetTickCount64();
+            const V3 d = s_objective.at - (s.at + V3{ 0, 5, 0 }); goal = d * (1 / (len(d) + .01f)); goal.y -= TUNE("goaldown", .09f);
+        }
+        const float gt = TUNE("goaltime", .35f), gy = wrap(atan2f(goal.x, goal.z) - s.yaw.v), gp = clampf(-asinf(clampf(goal.y, -1, 1)) - s.pitch.v, top, bottom), most = TUNE("goalturn", 3.2f);
+        s.look_y.to(gy, gt, dt, true, most); s.look_p.to(gp, gt, dt, false, most); s.idle = 60; return;
     }
     if (!about) s.round = 0;                                              /* the half turn: round the side the view is on already */
     if (about && !used) { if (!s.round) s.round = s.look_y.v < -.05f ? -PI : PI; s.look_y.to(s.round, TUNE("about", .9f), dt); s.idle = 60; return; }
     /* Back behind the dragon: at once for R3 (100), quickly after a half turn (60), else after a moment, a shorter one while the player steers hard. */
     const float push = clampf((fmaxf(fabsf(h.lx), fabsf(h.ly)) - .2f) / .6f, 0, 1), wait = h.kind == HK_KEYBOARD ? 1.1f : TUNE("backwait", 1.3f) - TUNE("backpush", .75f) * push;
     if (s.idle > wait) {
-        const float t = s.idle >= 100 ? .25f : s.idle > 50 ? TUNE("backround", .45f) : TUNE("backtime", .7f), most = s.idle > 50 ? TUNE("quickturn", 4.2f) : TUNE("backturn", 2.4f);
-        s.look_y.to(0, t, dt, true, most); s.look_p.to(0, t, dt, true, most);
+        const float bt = s.idle >= 100 ? .25f : s.idle > 50 ? TUNE("backround", .45f) : TUNE("backtime", .7f), most = s.idle > 50 ? TUNE("quickturn", 4.2f) : TUNE("backturn", 2.4f);
+        s.look_y.to(0, bt, dt, true, most); s.look_p.to(0, bt, dt, true, most);
     } else if (used) s.look_y.speed = s.look_p.speed = 0;
     else { const float f = expf(-dt / .12f); s.look_y.v = wrap(s.look_y.v + s.look_y.speed * dt); s.look_p.v = clampf(s.look_p.v + s.look_p.speed * dt, top, bottom); s.look_y.speed *= f; s.look_p.speed *= f; }
     s_aim.y = wrap(s.yaw.v + s.look_y.v); s_aim.p = s.pitch.v + s.look_p.v;
@@ -241,19 +330,40 @@ static V3 cross(V3 a, V3 b);
 #ifdef LAIR_DEV
 static V3 s_rider;
 #endif
-static float clear_way(ppu_context* ctx, uint32_t cam, V3 from, V3 dir, float want, float ball)
+float lair_sweep(const ppu_context* ctx, uint32_t ctl, V3 from, V3 dir, float want, float ball, V3* normal, uint32_t flight_filter)
 {
-    const uint32_t hull = g_r32(g_r32(s.ctl + 0xF84) + 0x1478); if (!hull) return want;
     GuestCall c(ctx); const uint32_t m = (uint32_t)((c.gpr[1] - 0x300) & ~0xFull);
-    memset(vm_base + m, 0, 0x100); g_put(m, from); g_put(m + 0x10, dir);
-    c.gpr[1] = m - 0x100; c.gpr[3] = hull; c.gpr[4] = m; c.gpr[5] = m + 0x10; c.gpr[6] = m + 0x10; c.gpr[7] = 0; c.gpr[8] = m + 0x20; c.fpr[1] = ball; c.fpr[2] = want;
-    func_002D0FEC(&c);
+    memset(vm_base + m, 0, 0x100); g_put(m, from);
+    c.gpr[1] = m - 0x100; c.fpr[1] = ball;
+    if (flight_filter) {
+        /* 0019B4CC uses the flight collision mask and a start/end pair.
+         * Both wrappers return the same 005CEBC4 contact record. */
+        g_put(m + 0x10, from + dir * want);
+        c.gpr[3] = m; c.gpr[4] = m + 0x10; c.gpr[6] = flight_filter; c.gpr[7] = m + 0x20; c.gpr[8] = 1;
+        func_0035E628(&c);
+    } else {
+        const uint32_t camera = g_r32(ctl + 0xF84), hull = camera ? g_r32(camera + 0x1478) : 0;
+        if (!hull) return want;
+        g_put(m + 0x10, dir);
+        c.gpr[3] = hull; c.gpr[4] = m; c.gpr[5] = m + 0x10; c.gpr[6] = m + 0x10; c.gpr[7] = 0; c.gpr[8] = m + 0x20; c.fpr[2] = want;
+        func_002D0FEC(&c);
+    }
     if (!(uint32_t)c.gpr[3]) return want;
 #ifdef LAIR_DEV
     static ULONGLONG t; if (TUNE("hlog", 0) && GetTickCount64() - t > 200) { t = GetTickCount64(); printf("[hit] want %.1f from %.1f %.1f %.1f:", want, from.x, from.y, from.z);
         for (int i = 0; i < 0xD0; i += 4) { const uint32_t w = g_r32(m + 0x20 + i); if (w) printf(" +%X:%.4g/%X", i, g_rf(m + 0x20 + i), w); } printf("\n"); fflush(stdout); }
 #endif
-    return want * clampf(g_rf(m + 0x20 + 0x60), 0, 1);
+    const float fraction = g_rf(m + 0x20 + 0x60);
+    if (!(fraction >= 0 && fraction < 1)) return want;
+    if (normal) {
+        /* +40 is the sphere contact normal, even at triangle edges. +50
+         * sometimes holds a face normal and sometimes unrelated data. */
+        const V3 n = g_v3(m + 0x20 + 0x40);
+        const float l = len(n);
+        if (!(l > .9f && l < 1.1f)) return want;
+        *normal = n * (1 / l);
+    }
+    return want * fraction;
 }
 
 /* Where the dragon's body really is. Half turns and dodges are animations that carry it far from the point the game moves
@@ -271,6 +381,11 @@ static V3 body_shift(ppu_context* ctx, uint32_t c, V3 pos, V3 u, V3 f)
 
 static float s_jolt, s_jolted;
 void lair_camera_jolt(float angle) { if (angle > s_jolt) { s_jolt = angle; s_jolted = 0; } }
+void lair_camera_approach(float strength)
+{
+    s.avoid = fmaxf(s.avoid, strength);
+    if (s.on) s.impact = fmaxf(s.impact, strength);
+}
 
 static void flight(ppu_context* ctx, uint32_t cam)
 {
@@ -283,6 +398,9 @@ static void flight(ppu_context* ctx, uint32_t cam)
     const float slow = hover ? 1 : 1 - smooth((speed - 20) / 25), fast = TUNE("near", 17) + clampf(speed / 180, 0, 1.3f) * TUNE("far", 8);
     const float size = lair_set[S_LOOK_DIST] / 100.0f, away = (fast + (TUNE("hovdist", 25) - fast) * slow) * size;
     if (!s.on || len(pos - s.at) > 60) {                              /* start from where the game's camera is */
+        HostPad h; lair_host_pad_peek(&h);
+        s.centre_press = h.presses[9]; s.centre_down = false; s_objective.sought = 0;
+        s.free_for = s.impact = s_jolt = 0;
         s.on = true; s_aim.on = false; s.at = pos; s.lock = s.unwind = false; s.idle = s.round = 0; s.was_y = yaw; s.was_p = pitch; s.turn_y.set(0); s.turn_p.set(0); for (Follow& b : s.body) b.set(0); s.high.set(TUNE("height", 5)); s.yaw.set(yaw); s.pitch.set(pitch); s.roll.set(0); s.dist.set(away); s.reach.set(1); s.share.set(1); s.look_y.set(0); s.look_p.set(0); s.rate_y = s.rate_p = 0; s.fov.set(g_rf(cam + 0x148)); s.push.set(0); s.kick.set(0); s.close.set(0); s.ahead_y.set(0); s.ahead_p.set(0); s.was_v = speed; s.calm_for = 0;
     }
     const V3 moved = body_shift(ctx, c, pos, u, f); const float ease = TUNE("bodylag", .15f);
@@ -303,16 +421,29 @@ static void flight(ppu_context* ctx, uint32_t cam)
     /* The view follows smoothly, aimed as far ahead of the turn as the smoothing would fall behind it. */
     const float ty = wrap(yaw - s.was_y) / dt, tp = wrap(pitch - s.was_p) / dt; s.was_y = yaw; s.was_p = pitch;
     s.turn_y.to(clampf(ty, -4, 4), .1f, dt); s.turn_p.to(clampf(tp, -4, 4), .1f, dt);
-    const float lag = TUNE("lag", .18f), lead = TUNE("lead", .15f);
-    s.yaw.to(yaw + s.turn_y.v * lead, lag, dt, true);
-    { const float p1 = pitch + s.turn_p.v * lead; s.pitch.to(clampf(p1 * (p1 < 0 ? TUNE("climb", .88f) : TUNE("follow", .92f)), -1.25f, 1.25f), lag, dt, true); }
+    /* A sudden stop or a deflection shouldn't be extrapolated as a deliberate
+     * turn. Let the horizon settle as the dragon recovers. */
+    s.impact *= expf(-dt / .23f);
+    if (!about && !hover && (s.was_v - speed > 10 + 250 * dt || fabsf(ty) > 4.5f || fabsf(tp) > 3.5f ||
+        (!lair_stick.turn && fabsf(ty) > 2.8f))) s.impact = 1;
+    /* The rate filter still remembers a dive when the ground guard levels
+     * the nose. Stop predicting past the nose as the actual turn ends. */
+    auto predict = [](float filtered, float rate) {
+        return filtered * ramp(rate * filtered / (.02f + .6f * filtered * filtered));
+    };
+    const float lead_y = predict(s.turn_y.v, ty), lead_p = predict(s.turn_p.v, tp);
+    const float lag = TUNE("lag", .16f) + .08f * s.impact, lead = TUNE("lead", .13f) * (1 - s.impact);
+    s.yaw.to(yaw + lead_y * lead, lag, dt, true);
+    const float p1 = pitch + clampf(lead_p * lead, -.17f, .17f);
+    s.pitch.to(clampf(p1 * (p1 < 0 ? TUNE("climb", .88f) : TUNE("follow", .92f)), -1.25f, 1.25f), lag, dt, true);
     look(ctx, dt, about, g_v3(g_r32(c + 0xF84) + 0x180));
     /* The horizon leans with the bank as seen from where the view looks: not to the side, the other way round looking back. */
-    s.roll.to(clampf(roll, -1.2f, 1.2f) * (TUNE("lean", .14f) + TUNE("leanfast", .03f) * clampf((speed - 60) / 120, 0, 1)) * cosf(s.look_y.v) * (hover ? .5f : 1), .3f, dt, true);
+    const float lean = (TUNE("lean", .14f) + TUNE("leanfast", .03f) * ramp((speed - 60) / 120)) * (1 - .75f * s.impact);
+    s.roll.to(clampf(roll, -1.2f, 1.2f) * lean * cosf(s.look_y.v) * (hover || s.lock ? .5f : 1), .3f, dt, true);
     /* Weight: the camera falls back a little when the dragon gains speed and closes in when it brakes. */
     float gain = (speed - s.was_v) / dt; s.was_v = speed; const bool dash = state >= 0xA && state <= 0xD;
     s.calm_for = state >= 0x12 && state <= 0x14 ? 0 : s.calm_for + dt; if (s.calm_for < .3f || fabsf(gain) > 400) gain = 0;
-    const float part = (1 - slow) * (s.lock ? .5f : 1) * TUNE("weight", 1);
+    const float part = (1 - slow) * (s.lock ? .5f : 1) * TUNE("weight", 1) * (1 - s.impact);
     s.push.to((dash ? 3 : clampf(gain * .05f, -1.2f, 3)) * part, .4f, dt); s.kick.to((dash ? 3 : clampf(gain * .03f, -1, 1.5f)) * part, dash ? .15f : .5f, dt);
     /* A locked target close by: further out and wider, so that both fit. */
     float foe[3]; s.close.to(s.lock && lair_lock_target(foe) ? 1 - smooth((len(V3{ foe[0], foe[1], foe[2] } - pos) - 50) / 110) : 0, 1, dt);
@@ -322,8 +453,10 @@ static void flight(ppu_context* ctx, uint32_t cam)
     /* The dragon keeps its height in the picture at every speed, distance and width of view. */
     s.high.to(TUNE("pivot", 3.0f) + (TUNE("frame", .30f) + TUNE("framehov", .30f) * slow) * far_ * tanf(s.fov.v * PI / 360), .7f, dt);
     /* The view looks a little into the turn; the camera stays where it is, so the dragon moves to the outside. */
-    const float calm = s.lock || about || hover || lair_camera_steers() ? 0 : 1 - clampf((fabsf(s.look_y.v) + fabsf(s.look_p.v)) / .35f, 0, 1);
-    s.ahead_y.to(clampf(s.turn_y.v * TUNE("ahead", .09f), -.13f, .13f) * calm, .45f, dt); s.ahead_p.to(clampf(s.turn_p.v * TUNE("aheadp", .05f), -.06f, .06f) * calm, .45f, dt);
+    const float calm = s.lock || about || hover || lair_camera_steers() ? 0 : (1 - s.impact) * (1 - ramp((fabsf(s.look_y.v) + fabsf(s.look_p.v)) / .35f));
+    const float ahead = lead_y * TUNE("ahead", .075f);
+    s.ahead_y.to(clampf(ahead, -.11f, .11f) * calm, ahead * s.ahead_y.v <= 0 ? .14f : .28f, dt);
+    s.ahead_p.to(clampf(lead_p * TUNE("aheadp", .04f), -.05f, .05f) * calm, lead_p * s.ahead_p.v <= 0 ? .12f : .3f, dt);
 
     float y = s.yaw.v + s.look_y.v; const float cr = cosf(s.roll.v), sr = sinf(s.roll.v), hull = TUNE("hull", 1);
     V3 right = { cosf(y), 0, -sinf(y) }; V3 fwd, up, from, way; float p, full, can;
@@ -334,27 +467,32 @@ static void flight(ppu_context* ctx, uint32_t cam)
         fwd = { sinf(y) * cp, -sinf(p), cosf(y) * cp };
         up = { fwd.y * right.z - fwd.z * right.y, fwd.z * right.x - fwd.x * right.z, fwd.x * right.y - fwd.y * right.x };
         from = pos + up * TUNE("pivot", 3.0f); way = pos + up * s.high.v - fwd * s.dist.v - from; full = len(way); way = way * (1 / full);
-        return can = hull ? clear_way(ctx, cam, from, way, full, TUNE("ball", 1.2f)) / full : 1;
+        return can = hull ? lair_sweep(ctx, c, from, way, full, TUNE("ball", 1.2f)) / full : 1;
     };
     float share = s.share.v; place(share);                                 /* one steady step a frame; between .8 and .9 it rests */
     if (s.pitch.v + s.look_p.v > -.05f) share = fminf(share + 1.5f * dt, 1);
     else if (can < .8f) share = fmaxf(share - 4 * dt * clampf((.8f - can) / .3f, .2f, 1), 0);
     else if (share < 1 && place(fminf(share + .15f, 1)) > .9f) share = fminf(share + 1.5f * dt, 1);
-    s.share.set(share); place(share);
+    if (share != s.share.v || (share < 1 && s.pitch.v + s.look_p.v <= -.05f)) place(share);
+    s.share.set(share);
     /* Never behind what is in the way (hard); a wider ball sees it coming, so that the camera is mostly there already (soft).
      * It goes out again only after a moment, slowly. */
-    float hard = can, soft = hull ? fminf(hard, clear_way(ctx, cam, from, way, full, TUNE("ball2", 2.0f)) / full) : 1;
+    /* If the pivot touches the wall, retry with a smaller sphere. Never
+     * reuse last frame's distance through an obstruction, even for one frame. */
+    float hard = can;
+    if (hard < .05f) hard = lair_sweep(ctx, c, from, way, full, .35f) / full;
+    float soft = hull ? fminf(hard, lair_sweep(ctx, c, from, way, full, TUNE("ball2", 2.6f)) / full) : 1;
     if (soft < .15f && hard > .5f) soft = hard;                            /* the wide ball began inside the ground or a wall beside the dragon */
-    if (hard >= .05f) s.inside = 0; else if ((s.inside += dt) < .2f) hard = soft = s.reach.v;            /* so did the small one: as it was, for a moment */
     if (soft < s.reach.v) { s.reach.to(soft, .12f, dt); s.free_for = 0; } else if ((s.free_for += dt) > .2f) s.reach.to(soft, .6f, dt); else s.reach.speed = 0;
     if (s.reach.v > hard) s.reach.set(hard);
-    const V3 at = from + way * (full * clampf(s.reach.v, .12f, 1));
+    const V3 at = from + way * (full * clampf(s.reach.v, 0, hard));
 
     s.cam = cam; memcpy(s.kept, vm_base + cam + 0x160, sizeof s.kept); s.kept_fov = g_rf(cam + 0x148);
     y += s.ahead_y.v; p = clampf(p + s.ahead_p.v, -1.45f, 1.45f);
     s.see = { sinf(y) * cosf(p), -sinf(p), cosf(y) * cosf(p) };            /* without the shaking, which is nobody's aim */
     s_jolted += dt; if ((s_jolt *= expf(-dt * 8)) < .0005f) s_jolt = 0;
-    y += s_jolt * .5f * sinf(s_jolted * 71 + 1); p += s_jolt * cosf(s_jolted * 57);
+    const float shake = s_jolt * ramp(s_jolted / .045f) * ramp(s.reach.v / .7f);
+    y += shake * .45f * sinf(s_jolted * 35); p += shake * cosf(s_jolted * 29);
     right = { cosf(y), 0, -sinf(y) }; fwd = { sinf(y) * cosf(p), -sinf(p), cosf(y) * cosf(p) }; up = cross(fwd, right);
     g_put(cam + 0x160, right * cr + up * sr); g_put(cam + 0x170, up * cr - right * sr); g_put(cam + 0x180, fwd); g_put(cam + 0x190, at);
     g_wf(cam + 0x148, s.fov.v + s.kick.v);
@@ -397,12 +535,12 @@ static V3 between(V3 now, V3 old, float k, float& side)
     if (fabsf(d) > 2 && side * d < 0) d += 2 * PI * side; else if (!side && fabsf(d) > .1f) side = d < 0 ? -1.0f : 1.0f;
     const float y = y1 + d * k, p = p1 + (p0 - p1) * k, l = ln + (lo - ln) * k; return { sinf(y) * cosf(p) * l, sinf(p) * l, cosf(y) * cosf(p) * l };
 }
-static void glide(uint32_t cam, bool mine)
+static void glide(ppu_context* ctx, uint32_t cam, bool mine)
 {
-    auto& g = s_glide; const ULONGLONG now = GetTickCount64(); const bool flying = s.ctl && now - s.seen < 2000;
+    auto& g = s_glide; const ULONGLONG now = GetTickCount64(); const uint32_t geo = s.ctl && now - s.seen < 2000 ? g_r32(s.ctl + 0x80) : 0; const bool flying = lair_set[S_CAMERA] && geo != 0;
     V3 eye = g_v3(cam + 0x190), fwd = g_v3(cam + 0x180), up = g_v3(cam + 0x170); float fov = g_rf(cam + 0x148);
     if (flying) {
-        const V3 pos = g_v3(g_r32(s.ctl + 0x80) + 0x30); V3 off = eye - pos;
+        const V3 pos = g_v3(geo + 0x30); V3 off = eye - pos;
         if (g.any && g.mine != mine && now - g.at < 1500 && (g.flying || g_r32(cam) == 0x10132A28)) {
             const V3 old = g.eye - (g.flying ? g.pos : pos); if (len(old - off) < 150) { g.left = 1; g.off = old; g.fwd = g.now_fwd; g.up = g.now_up; g.fov = g.now_fov; g.side = 0; g.time = TUNE("glide", .45f) + .5f * acosf(clampf(dot(g.fwd, fwd), -1, 1)) / PI; }
         }
@@ -412,7 +550,23 @@ static void glide(uint32_t cam, bool mine)
             fwd = unit(between(fwd, g.fwd, k, g.side)); off = between(off, g.off, k, g.side); up = up * (1 - k) + g.up * k; fov = fov * (1 - k) + g.fov * k;
             if (len(cross(up, fwd)) < .1f) up = { 0, 1, 0 };
             const V3 left = unit(cross(up, fwd)); up = cross(fwd, left); eye = pos + off;
+            /* Two clear endpoints can have a wall between them during an
+             * orbit. Protect the actual blend as we return to flight. */
+            if (mine) {
+                const V3 pivot = pos + up * TUNE("pivot", 3.0f), path = eye - pivot;
+                const float distance = len(path);
+                if (distance > .01f && TUNE("hull", 1)) {
+                    const V3 dir = path * (1 / distance);
+                    eye = pivot + dir * lair_sweep(ctx, s.ctl, pivot, dir, distance, .35f);
+                }
+                s.eye = eye;
+                s.see = unit(between(s.see, g.fwd, k, g.side));
+            }
             g_put(cam + 0x160, left); g_put(cam + 0x170, up); g_put(cam + 0x180, fwd); g_put(cam + 0x190, eye); g_wf(cam + 0x148, fov);
+        }
+        if (mine) {
+            s.view_fov = fov;
+            s.view_bank = atan2f(g_rf(cam + 0x164), up.y);
         }
         g.pos = pos;
     } else g.left = 0;
@@ -426,7 +580,7 @@ void func_002A3D38(ppu_context* ctx)
     if (cam != s.cam) restore();
     if (!s.cam) {                                                      /* else the same frame again */
         const bool mine = ours(cam); if (mine) flight(ctx, cam); else s.on = false;
-        glide(cam, mine);
+        glide(ctx, cam, mine);
 #ifdef LAIR_DEV
         static uint32_t was[4]; const uint32_t is[4] = { cam, mine, s.ctl ? g_r32(s.ctl + 0xE78) : 0, s.ctl ? g_r32(s.ctl + 0xCCC) : 0 };
         if (memcmp(was, is, sizeof is)) { if (g_r32(cam) == 0x10132A28) { printf("[blend] %08X:", cam); for (uint32_t o = 0; o < 0x1600; o += 4) { const uint32_t w = g_r32(cam + o); if (w >= 0x90000000 && w < 0x94800000 && !(w & 3)) { const uint32_t v = g_r32(w); if (v >= 0x10130000 && v < 0x10138000) printf(" +%X %08X(%08X)", o, w, v); } else if (o >= 0x100 && o < 0x160) printf(" +%X=%g", o, g_rf(cam + o)); } printf("\n"); }

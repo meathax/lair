@@ -168,9 +168,23 @@ static const char kPresentHLSL[] =
     "}\n"
     "Texture2D<float4> src : register(t0);\n"
     "SamplerState smp : register(s1);\n"
+#ifdef RSX_D3D12_SHARPEN
+    "cbuffer Detail : register(b0) { float sharpness; float boxScale; };\n"
+#endif
     "float4 blit_area(VSOut i) {\n"
     "    uint w, h; src.GetDimensions(w, h);\n"
     "    float2 d = float2(ddx(i.uv.x), ddy(i.uv.y));\n"
+#ifdef RSX_D3D12_SHARPEN
+    /* A bilinear sample at the common corner averages four texels.
+     * At 4x, average the four disjoint 2x2 quadrants of the footprint. */
+    "    if (boxScale == 2) return src.SampleLevel(smp, i.uv, 0);\n"
+    "    if (boxScale == 4) {\n"
+    "        float2 t = 1.0 / float2(w, h);\n"
+    "        float2 r = float2(t.x, -t.y);\n"
+    "        return 0.25 * (src.SampleLevel(smp, i.uv - t, 0) + src.SampleLevel(smp, i.uv + t, 0)\n"
+    "                     + src.SampleLevel(smp, i.uv - r, 0) + src.SampleLevel(smp, i.uv + r, 0));\n"
+    "    }\n"
+#endif
     "    float2 fp = abs(d) * float2(w, h);\n"
     "    if (fp.x <= 1.25 && fp.y <= 1.25) return src.SampleLevel(smp, i.uv, 0);\n"
     "    int nx = clamp((int)ceil(fp.x - 0.01), 1, 4), ny = clamp((int)ceil(fp.y - 0.01), 1, 4);\n"
@@ -187,7 +201,6 @@ static const char kPresentHLSL[] =
      * sample at least one source texel away when stretching. Limit the
      * correction to existing local luminance and fade it out at hard edges
      * so lettering and silhouettes don't acquire bright or dark outlines. */
-    "cbuffer Detail : register(b0) { float sharpness; };\n"
     "float4 ps_sharpen(VSOut i) : SV_Target {\n"
     "    uint w, h; src.GetDimensions(w, h);\n"
     "    float2 d = max(abs(float2(ddx(i.uv.x), ddy(i.uv.y))), 1.0 / float2(w, h));\n"
@@ -200,7 +213,11 @@ static const char kPresentHLSL[] =
     "    float lo = min(y, min(min(n,s), min(e,a)));\n"
     "    float hi = max(y, max(max(n,s), max(e,a)));\n"
     "    float gain = sharpness * (1 - smoothstep(0.16, 0.5, hi - lo));\n"
-    "    float detail = clamp(y - (n+s+e+a)*0.25, -0.05, 0.05) * gain;\n"
+    /* Strengthen fine texture but avoid steepening an AA ramp. A strong
+     * gradient across an edge still permits detail along that edge. */
+    "    float2 weight = 1 - smoothstep(0.06, 0.22, abs(float2(n-s, e-a)));\n"
+    "    float2 residual = y - 0.5 * float2(n+s, e+a);\n"
+    "    float detail = clamp(0.7 * dot(residual, weight), -0.05, 0.05) * gain;\n"
     "    return float4(saturate(c.rgb + clamp(detail, lo-y, hi-y)), c.a);\n"
     "}\n"
 #endif

@@ -43,10 +43,16 @@ static void lair_native_22B8_4F78(spu_context* ctx)
      * the slow way. Only the first element counts: here it stands in all four. */
 #define LAIR_SCALAR(a) lair_u(_mm_set1_epi32((int)lair_ls32(ls, a)))
     u128 sum = LAIR_SCALAR(Q + 804);
+    /* XZ already duplicates its two lanes. Evaluate both layers in those lanes
+     * together, then restore each duplicated pair before the texture reads.
+     * The two blends and accumulation still run in guest order. */
+    const u128 scale = lair_u(_mm_unpacklo_epi64(lair_v(LAIR_SCALAR(q + 0x20)), lair_v(LAIR_SCALAR(q + 400 + 0x20))));
+    const u128 offset = lair_u(_mm_unpacklo_epi64(lair_v(LAIR_XZ(spu_ls_read128_f(ls, q + 0x10))), lair_v(LAIR_XZ(spu_ls_read128_f(ls, q + 400 + 0x10)))));
+    const u128 est = spu_fi(scale, spu_frest(scale)), r0 = spu_fm(one, est), r1 = spu_fma(spu_fnms(r0, scale, one), est, r0);
+    const u128 tile = spu_fm(spu_fa(where, offset), r1), both = spu_fs(tile, spu_csflt(spu_cflts(tile, 173), 155));
     for (int i = 0; i < 2; i++, q += 400, e += 400) {
-        const u128 blend = LAIR_SCALAR(e + 0x10), scale = LAIR_SCALAR(q + 0x20), strength = LAIR_SCALAR(q + 0x24);
-        const u128 est = spu_fi(scale, spu_frest(scale)), r0 = spu_fm(one, est), r1 = spu_fma(spu_fnms(r0, scale, one), est, r0);
-        const u128 tile = spu_fm(spu_fa(where, LAIR_XZ(spu_ls_read128_f(ls, q + 0x10))), r1), uv = spu_fs(tile, spu_csflt(spu_cflts(tile, 173), 155));
+        const u128 blend = LAIR_SCALAR(e + 0x10), strength = LAIR_SCALAR(q + 0x24);
+        const u128 uv = lair_u(i ? _mm_unpackhi_epi64(lair_v(both), lair_v(both)) : _mm_unpacklo_epi64(lair_v(both), lair_v(both)));
         const u128 A = lair_22B8_layer(ls, P, lair_ls32(ls, e + 12), uv), B = lair_22B8_layer(ls, P, lair_ls32(ls, e + 8), uv);
         const u128 v = spu_fs(spu_fma(B, spu_fs(one, blend), spu_fm(A, blend)), half);
         sum = spu_fma(spu_fm(v, strength), k, sum);
