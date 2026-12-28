@@ -1,0 +1,1072 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Lair for PC",
+  "repo": "meathax/lair",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of Lair, USA disc BCUS98112 (.iso, or the folder with PS3_GAME)",
+      "help": "A decrypted disc image, or an encrypted one with its .dkey file beside it. Setup copies about 24 GB.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        },
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "BCUS98112"
+        ]
+      }
+    },
+    {
+      "id": "program",
+      "label": "RPCS3 (rpcs3.exe), or the disc's EBOOT.elf",
+      "help": "The disc's program file is encrypted. RPCS3 with the PS3 firmware installed opens it once. Not needed if RPCS3 or EBOOT.elf is beside your copy.",
+      "role": "other",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "exe",
+            "elf"
+          ]
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "Lair.exe"
+    ],
+    "args": [
+      "--data={data}"
+    ],
+    "opens": "game"
+  },
+  "prepare": {
+    "program": [
+      "Lair.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}",
+      "--program={input:program}",
+      "--data={data}"
+    ],
+    "label": "Copying the game from your disc",
+    "done": [
+      "{data}/EBOOT.elf",
+      "{data}/disc/PS3_GAME/PARAM.SFO",
+      "{data}/disc/PS3_GAME/USRDIR/data/shipRes.dat"
+    ],
+    "keeps_copy": true
+  },
+  "saves": [
+    "{data}/save",
+    "{data}/Lair.ini"
+  ],
+  "folders": {
+    "game": [
+      {
+        "path": "{data}/disc"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/save"
+      }
+    ],
+    "cache": [
+      {
+        "path": "{data}/cache"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "open": "saves"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "open": "logs"
+    },
+    {
+      "id": "clear_shaders",
+      "label": "Clear Shader Cache",
+      "clear": "cache/shaders"
+    }
+  ],
+  "exit_codes": {
+    "20": "The game could not be imported. Choose your USA copy of Lair (BCUS98112) again.",
+    "21": "The game's files are missing or damaged. Run setup again.",
+    "22": "Lair needs a graphics card and driver with Direct3D 12. Update the graphics driver and try again.",
+    "23": "Windows is missing its Media Feature Pack, which the game's films need. Add it in Settings, System, Optional features.",
+    "24": "There was not enough memory for the game. Close other programs and try again.",
+    "25": "Lair does not know one of the launch options. Remove your own launch options and try again.",
+    "26": "Lair is already running, or its setup is. Close it and try again."
+  },
+  "system": {
+    "windows": {
+      "version": "10.0.18362",
+      "graphics": {
+        "d3d12": "11_0"
+      }
+    },
+    "minimum": {
+      "os": "Windows 10 (version 1903) or 11, 64-bit",
+      "cpu": "An x86-64 processor with AVX2 and FMA",
+      "cpu_features": [
+        "avx2"
+      ],
+      "gpu": "A graphics card with Direct3D 12",
+      "storage": "26 GB"
+    },
+    "notes": "Developed and tested on an Intel Core i9-13900K with an NVIDIA GeForce RTX 4090. The first visit to a level builds its shaders and can stutter."
+  },
+  "config": [
+    {
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/Lair.ini"
+        }
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "Controls",
+      "advanced": true
+    },
+    {
+      "id": "Sound and System",
+      "advanced": true
+    }
+  ],
+  "settings": [
+    {
+      "id": "display_mode",
+      "label": "Display Mode",
+      "group": "Display",
+      "help": "Borderless covers the whole screen and lets you switch to other programs at once.",
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display_mode": "0"
+          }
+        },
+        {
+          "label": "Borderless",
+          "set": {
+            "display_mode": "1"
+          }
+        },
+        {
+          "label": "Full Screen",
+          "set": {
+            "display_mode": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "display_mode": "1"
+      }
+    },
+    {
+      "id": "window_size",
+      "label": "Window Size",
+      "group": "Display",
+      "help": "The size of the window when Display Mode is Windowed.",
+      "choices": [
+        {
+          "label": "1280 x 720",
+          "set": {
+            "window_size": "0"
+          }
+        },
+        {
+          "label": "1600 x 900",
+          "set": {
+            "window_size": "1"
+          }
+        },
+        {
+          "label": "1920 x 1080",
+          "set": {
+            "window_size": "2"
+          }
+        },
+        {
+          "label": "2560 x 1440",
+          "set": {
+            "window_size": "3"
+          }
+        },
+        {
+          "label": "3200 x 1800",
+          "set": {
+            "window_size": "4"
+          }
+        },
+        {
+          "label": "3840 x 2160",
+          "set": {
+            "window_size": "5"
+          }
+        }
+      ],
+      "defaults": {
+        "window_size": "2"
+      },
+      "when": {
+        "display_mode": "0"
+      }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Display",
+      "help": "How finely the game is drawn. Above your screen's own size it smooths edges, at a cost.",
+      "choices": [
+        {
+          "label": "Match the Screen",
+          "set": {
+            "resolution": "0"
+          }
+        },
+        {
+          "label": "1280 x 720 (PS3)",
+          "set": {
+            "resolution": "1"
+          }
+        },
+        {
+          "label": "1920 x 1080",
+          "set": {
+            "resolution": "2"
+          }
+        },
+        {
+          "label": "2560 x 1440",
+          "set": {
+            "resolution": "3"
+          }
+        },
+        {
+          "label": "3840 x 2160",
+          "set": {
+            "resolution": "4"
+          }
+        },
+        {
+          "label": "5120 x 2880",
+          "set": {
+            "resolution": "5"
+          }
+        },
+        {
+          "label": "7680 x 4320",
+          "set": {
+            "resolution": "6"
+          }
+        }
+      ],
+      "defaults": {
+        "resolution": "0"
+      }
+    },
+    {
+      "id": "frame_rate",
+      "label": "Frame Rate",
+      "group": "Display",
+      "help": "The most frames drawn each second. The game itself always runs at its original speed.",
+      "choices": [
+        {
+          "label": "Original (30)",
+          "set": {
+            "frame_rate": "0"
+          }
+        },
+        {
+          "label": "60",
+          "set": {
+            "frame_rate": "1"
+          }
+        },
+        {
+          "label": "90",
+          "set": {
+            "frame_rate": "2"
+          }
+        },
+        {
+          "label": "120",
+          "set": {
+            "frame_rate": "3"
+          }
+        },
+        {
+          "label": "144",
+          "set": {
+            "frame_rate": "4"
+          }
+        },
+        {
+          "label": "165",
+          "set": {
+            "frame_rate": "5"
+          }
+        },
+        {
+          "label": "240",
+          "set": {
+            "frame_rate": "6"
+          }
+        },
+        {
+          "label": "Unlimited",
+          "set": {
+            "frame_rate": "7"
+          }
+        }
+      ],
+      "defaults": {
+        "frame_rate": "1"
+      }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "group": "Display",
+      "help": "Shows each frame whole. Off lowers the delay but the picture may tear.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "vsync": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "vsync": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "vsync": "1"
+      }
+    },
+    {
+      "id": "aspect",
+      "label": "Picture Shape",
+      "group": "Display",
+      "help": "On a wider screen, show more of the world or keep the original shape with black bars.",
+      "choices": [
+        {
+          "label": "Original 16:9",
+          "set": {
+            "aspect": "0"
+          }
+        },
+        {
+          "label": "Fill the Screen",
+          "set": {
+            "aspect": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "aspect": "1"
+      }
+    },
+    {
+      "id": "hdr",
+      "label": "HDR",
+      "group": "Display",
+      "help": "For screens in HDR mode: brighter fire, sun and spells.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "hdr": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "hdr": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "hdr": "0"
+      }
+    },
+    {
+      "id": "hdr_white",
+      "label": "HDR Brightness",
+      "group": "Display",
+      "help": "How bright ordinary white is in HDR.",
+      "slider": {
+        "key": "hdr_white",
+        "min": 80,
+        "max": 500,
+        "step": 10,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "hdr_white": "200"
+      },
+      "when": {
+        "hdr": "1"
+      }
+    },
+    {
+      "id": "antialiasing",
+      "label": "Edge Smoothing",
+      "group": "Graphics",
+      "help": "Smooths jagged edges. MSAA looks best, FXAA is the fastest.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "antialiasing": "0"
+          }
+        },
+        {
+          "label": "FXAA",
+          "set": {
+            "antialiasing": "1"
+          }
+        },
+        {
+          "label": "MSAA 2x",
+          "set": {
+            "antialiasing": "2"
+          }
+        },
+        {
+          "label": "MSAA 4x",
+          "set": {
+            "antialiasing": "3"
+          }
+        },
+        {
+          "label": "MSAA 8x",
+          "set": {
+            "antialiasing": "4"
+          }
+        }
+      ],
+      "defaults": {
+        "antialiasing": "1"
+      }
+    },
+    {
+      "id": "sharpness",
+      "label": "Sharpness",
+      "group": "Graphics",
+      "help": "Brings out fine detail after edge smoothing in SDR. Set to zero for the original softness.",
+      "slider": {
+        "key": "sharpness",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "sharpness": "40"
+      },
+      "when": {
+        "hdr": "0"
+      }
+    },
+    {
+      "id": "anisotropic",
+      "label": "Texture Filtering",
+      "group": "Graphics",
+      "help": "Keeps ground and walls sharp when seen at a low angle.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "anisotropic": "0"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "anisotropic": "1"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "anisotropic": "2"
+          }
+        },
+        {
+          "label": "8x",
+          "set": {
+            "anisotropic": "3"
+          }
+        },
+        {
+          "label": "16x",
+          "set": {
+            "anisotropic": "4"
+          }
+        }
+      ],
+      "defaults": {
+        "anisotropic": "4"
+      }
+    },
+    {
+      "id": "shadows",
+      "label": "Shadow Quality",
+      "group": "Graphics",
+      "help": "Finer, softer shadows. Takes effect the next time the game starts.",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "shadows": "0"
+          }
+        },
+        {
+          "label": "High",
+          "set": {
+            "shadows": "1"
+          }
+        },
+        {
+          "label": "Ultra",
+          "set": {
+            "shadows": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "shadows": "2"
+      }
+    },
+    {
+      "id": "motion_blur",
+      "label": "Motion Blur",
+      "group": "Graphics",
+      "help": "The original's blur of the world at speed.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "motion_blur": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "motion_blur": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "motion_blur": "1"
+      }
+    },
+    {
+      "id": "depth_of_field",
+      "label": "Depth of Field",
+      "group": "Graphics",
+      "help": "The original's soft focus on far things.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "depth_of_field": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "depth_of_field": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "depth_of_field": "1"
+      }
+    },
+    {
+      "id": "bloom",
+      "label": "Bloom",
+      "group": "Graphics",
+      "help": "The glow around bright light.",
+      "slider": {
+        "key": "bloom",
+        "min": 0,
+        "max": 100,
+        "step": 10,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "bloom": "100"
+      }
+    },
+    {
+      "id": "field_of_view",
+      "label": "Field of View",
+      "group": "Graphics",
+      "help": "Shows more of the world at once.",
+      "slider": {
+        "key": "field_of_view",
+        "min": -10,
+        "max": 40,
+        "step": 2,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "field_of_view": "10"
+      }
+    },
+    {
+      "id": "controls",
+      "label": "Flight Controls",
+      "group": "Flight and Camera",
+      "help": "Enhanced: quick turning and R2 to fly faster. Original: the flight of the PS3 game, with buttons for its motion moves.",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "controls": "0"
+          }
+        },
+        {
+          "label": "Enhanced",
+          "set": {
+            "controls": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "controls": "1"
+      }
+    },
+    {
+      "id": "camera",
+      "label": "Flight Camera",
+      "group": "Flight and Camera",
+      "help": "Enhanced follows the flight and turns with the right stick. Original is the PS3 camera.",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "camera": "0"
+          }
+        },
+        {
+          "label": "Enhanced",
+          "set": {
+            "camera": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "camera": "1"
+      }
+    },
+    {
+      "id": "invert_flight",
+      "label": "Flight Up / Down",
+      "group": "Flight and Camera",
+      "help": "Normal: pull back to climb, push forward to dive.",
+      "choices": [
+        {
+          "label": "Normal",
+          "set": {
+            "invert_flight": "0"
+          }
+        },
+        {
+          "label": "Inverted",
+          "set": {
+            "invert_flight": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "invert_flight": "0"
+      }
+    },
+    {
+      "id": "invert_camera",
+      "label": "Camera Up / Down",
+      "group": "Flight and Camera",
+      "help": "Inverted: push up to look down.",
+      "choices": [
+        {
+          "label": "Normal",
+          "set": {
+            "invert_camera": "0"
+          }
+        },
+        {
+          "label": "Inverted",
+          "set": {
+            "invert_camera": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "invert_camera": "0"
+      }
+    },
+    {
+      "id": "mouse_steers",
+      "label": "Mouse Flight",
+      "group": "Flight and Camera",
+      "help": "On: the dragon flies where you look with the mouse. Off: the mouse only looks around.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "mouse_steers": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "mouse_steers": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "mouse_steers": "1"
+      }
+    },
+    {
+      "id": "auto_level",
+      "label": "Level Out",
+      "group": "Flight and Camera",
+      "help": "The dragon levels out when you let go of the stick. Off: it keeps its climb or dive, as on PS3.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "auto_level": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "auto_level": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "auto_level": "1"
+      }
+    },
+    {
+      "id": "lock_on_camera",
+      "label": "Lock-On Camera",
+      "group": "Flight and Camera",
+      "help": "Follow the game's locked target. With Enhanced controls, hold R3 to look ahead.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "lock_on_camera": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "lock_on_camera": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "lock_on_camera": "1"
+      }
+    },
+    {
+      "id": "turn_speed",
+      "label": "Turn Speed",
+      "group": "Flight and Camera",
+      "help": "How fast the dragon turns, climbs and dives.",
+      "slider": {
+        "key": "turn_speed",
+        "min": 60,
+        "max": 160,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "turn_speed": "100"
+      }
+    },
+    {
+      "id": "camera_speed",
+      "label": "Camera Speed",
+      "group": "Flight and Camera",
+      "help": "How fast the right stick turns the camera.",
+      "slider": {
+        "key": "camera_speed",
+        "min": 25,
+        "max": 300,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "camera_speed": "100"
+      }
+    },
+    {
+      "id": "camera_distance",
+      "label": "Camera Distance",
+      "group": "Flight and Camera",
+      "help": "How far the camera stays behind your dragon.",
+      "slider": {
+        "key": "camera_distance",
+        "min": 70,
+        "max": 180,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "camera_distance": "125"
+      }
+    },
+    {
+      "id": "camera_returns",
+      "label": "Camera Returns",
+      "group": "Flight and Camera",
+      "help": "The camera swings back behind the dragon a moment after you stop moving it. Off: only R3 does that.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "camera_returns": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "camera_returns": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "camera_returns": "1"
+      }
+    },
+    {
+      "id": "camera_shake",
+      "label": "Camera Shake",
+      "group": "Flight and Camera",
+      "help": "How much the view shakes for a moment when you are hit.",
+      "slider": {
+        "key": "camera_shake",
+        "min": 0,
+        "max": 100,
+        "step": 25,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "camera_shake": "100"
+      }
+    },
+    {
+      "id": "rumble",
+      "label": "Vibration",
+      "group": "Controls",
+      "help": "The strength of the controller's motors.",
+      "slider": {
+        "key": "rumble",
+        "min": 0,
+        "max": 100,
+        "step": 10,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "rumble": "100"
+      }
+    },
+    {
+      "id": "stick_dead_zone",
+      "label": "Stick Dead Zone",
+      "group": "Controls",
+      "help": "How far a stick moves before anything happens. Raise it if the camera drifts by itself.",
+      "slider": {
+        "key": "stick_dead_zone",
+        "min": 0,
+        "max": 40,
+        "step": 1,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "stick_dead_zone": "13"
+      }
+    },
+    {
+      "id": "stick_curve",
+      "label": "Stick Curve",
+      "group": "Controls",
+      "help": "Higher makes small movements finer. The full push stays the same.",
+      "slider": {
+        "key": "stick_curve",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "stick_curve": "100"
+      }
+    },
+    {
+      "id": "mouse_speed",
+      "label": "Mouse Speed",
+      "group": "Controls",
+      "help": "How fast the mouse turns the camera.",
+      "slider": {
+        "key": "mouse_speed",
+        "min": 10,
+        "max": 400,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "mouse_speed": "100"
+      }
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "group": "Sound and System",
+      "help": "Everything at once. Music, effects and voices are in the game's own Options.",
+      "slider": {
+        "key": "volume",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%.0f"
+      },
+      "defaults": {
+        "volume": "100"
+      }
+    },
+    {
+      "id": "mute_in_background",
+      "label": "Mute in Background",
+      "group": "Sound and System",
+      "help": "Silent while another program is in front.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "mute_in_background": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "mute_in_background": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "mute_in_background": "1"
+      }
+    },
+    {
+      "id": "pause_in_background",
+      "label": "Pause in Background",
+      "group": "Sound and System",
+      "help": "Pauses the game when you switch to another program.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "pause_in_background": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "pause_in_background": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "pause_in_background": "1"
+      }
+    },
+    {
+      "id": "skip_intro",
+      "label": "Skip Logos",
+      "group": "Sound and System",
+      "help": "Starts straight at the main menu.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "skip_intro": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "skip_intro": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "skip_intro": "0"
+      }
+    },
+    {
+      "id": "show_fps",
+      "label": "Show Frame Rate",
+      "group": "Sound and System",
+      "help": "A small frame counter in the corner.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "show_fps": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "show_fps": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "show_fps": "0"
+      }
+    }
+  ]
+}
