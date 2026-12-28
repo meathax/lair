@@ -33,9 +33,20 @@ startup is remembered until decoding begins. The next scene may still need time 
 | Half turn | Left stick pressed (L3) | X |
 | Camera behind the dragon: tap. Show the objective: hold | Right stick pressed (R3) | C |
 
-While locked on, flick the right stick or the mouse to change the target. *Flight Camera* and *Flight Controls* in PC
-SETTINGS switch between Enhanced and the game's Original. On the ground the game's own controls apply. The game shows its
-original PlayStation button pictures.
+With Enhanced controls and camera, leave **Lock-On Camera** on for these shortcuts.
+
+| While locked on | Controller | Keyboard and mouse |
+|---|---|---|
+| Choose a visible target or part in a direction | Flick the right stick | Swipe the mouse |
+| Cycle to another enemy, even if the marks overlap | Tap R3 | Tap C |
+| Check the flight path without dropping the lock | Hold R3 | Hold C |
+
+Without a lock, hold **R3** or **C** to find the objective. If the objective itself is targetable, the marker favours
+it while you're looking at it. Moving the camera manually cancels that preference. On the ground, R3 or C also centres
+the camera. For repeated shake actions while latched on, hold **B (Circle)** or **F**.
+
+*Flight Camera* and *Flight Controls* in PC SETTINGS switch independently between Enhanced and Original. The game shows
+its original PlayStation button pictures. See the [flight report](docs/FLIGHT.md) for the changes and test results.
 
 ## Developing
 
