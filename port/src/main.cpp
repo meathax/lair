@@ -1,12 +1,15 @@
 /* Lair for PC: entry point.
  *
  *     Lair.exe                 play the installed game (data\ next to the exe)
+ *     Lair.exe --data=FOLDER   everything the game writes, its settings too, goes there (or RECOMPLAUNCHER_DATA)
+ *     Lair.exe --prepare ...   the import without a window: prepare.cpp
  *     Lair.exe EBOOT.elf       developer start: paths from PS3_VFS_ROOT / PS3_GAMEDATA_ROOT / PS3_HDD1_ROOT
  *
  * Sets the runtime up for this title, maps the guest's memory, loads the decrypted executable and runs its main thread
  * here. The window and the RSX command reader are in frame_clock.cpp. */
 #include "lair.h"
 #include "launcher.h"
+#include "import.h"
 #include "settings.h"
 #include "host_input.h"
 #include "ui.h"
@@ -81,6 +84,8 @@ static void use_fast_cores(void)
 static void title_defaults(void)
 {
     lair_default_env("PS3_TITLE", "Lair");
+    /* The game does not act on the request to exit (not within 20 s either); a save being written is waited for apart from this. */
+    lair_default_env("PS3_QUIT_GRACE_MS", "500");
     /* Its vblank, flip and user handlers run on libgcm's own interrupt thread; the default runs them on whichever game
      * thread makes the next firmware call, which may hold the very lock the handler wants. */
     lair_default_env("GCM_INTR_THREAD", "1");
@@ -139,22 +144,48 @@ static void title_defaults(void)
     lair_default_env("PAD_NO_HOST", "1");
 }
 
-static fs::path exe_dir(void) { wchar_t p[MAX_PATH]; GetModuleFileNameW(NULL, p, MAX_PATH); return fs::path(p).parent_path(); }
+static fs::path exe_dir(void) { static wchar_t p[32768]; GetModuleFileNameW(NULL, p, 32768); return fs::path(p).parent_path(); }
 
-static int fail(const char* msg)
+bool lair_hosted(void) { const char* e = getenv("RECOMPLAUNCHER"); return e && *e == '1'; }
+
+static int fail(const char* msg, int code)
 {
     fprintf(stderr, "%s\n", msg);
-    MessageBoxA(NULL, msg, "Lair", MB_OK | MB_ICONERROR);
-    return 1;
+    if (!lair_hosted()) MessageBoxA(NULL, msg, "Lair", MB_OK | MB_ICONERROR);
+    return code;
+}
+
+struct Options { fs::path data, game, program; bool own_data = false, named = false, prepare = false; std::string elf, bad; };
+/* --name=value or --name value; an empty value is none (an input that was left out). (The narrow arguments are UTF-8: lair.manifest.) */
+static Options options(int argc, char** argv)
+{
+    Options o;
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i]; bool taken = false;
+        if (a == "--prepare") { o.prepare = true; continue; }
+        for (const auto& [name, to] : { std::pair<std::string, fs::path*>{ "--data", &o.data }, { "--game", &o.game }, { "--program", &o.program } }) {
+            if (a == name && i + 1 < argc) { *to = argv[++i]; taken = true; }
+            else if (a.compare(0, name.size() + 1, name + "=") == 0) { *to = a.substr(name.size() + 1); taken = true; }
+        }
+        if (taken) continue;
+        if (a[0] != '-' && !a.empty() && o.elf.empty() && !lair_hosted()) o.elf = a; else o.bad = a;
+    }
+    o.named = !o.data.empty();
+    const wchar_t* e = _wgetenv(L"RECOMPLAUNCHER_DATA");
+    if (o.data.empty() && e && *e) o.data = e;
+    o.own_data = !o.data.empty();
+    std::error_code ec; o.data = o.own_data ? fs::absolute(o.data, ec).lexically_normal() : exe_dir() / "data";      /* (the working folder changes) */
+    return o;
 }
 
 /* One game per data folder: a second one would write over the first one's save. A second start brings the window of the
  * running game to the front, or waits for a game that is still closing. True: this one goes on. */
-static bool only_one(const fs::path& data)
+static bool only_one(const fs::path& data, bool wait = true)
 {
     std::wstring key = data.wstring(); CharLowerW(key.data());
     const HANDLE m = CreateMutexW(NULL, FALSE, (L"Local\\Lair-" + std::to_wstring(std::hash<std::wstring>()(key))).c_str());      /* kept until the end */
     for (int i = 0; m && WaitForSingleObject(m, 100) == WAIT_TIMEOUT; i++) {
+        if (!wait) return false;
         HWND w = NULL;
         EnumWindows([](HWND h, LPARAM out) -> BOOL {
             wchar_t c[64] = L"", mine[1024] = L"", its[1024] = L""; DWORD id = 0, n = 1024; GetClassNameW(h, c, 64);
@@ -167,20 +198,24 @@ static bool only_one(const fs::path& data)
         if (w) {
             if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
             SetForegroundWindow(w);
-            /* A game that was quit from its menu keeps its window for the 3 s ps3_host_quit gives it. The launcher closes at once. */
+            /* A game that was quit from its menu keeps its window for the moment ps3_host_quit gives it. The launcher closes at once. */
             wchar_t c[64] = L""; GetClassNameW(w, c, 64);
             return wcscmp(c, L"LairLauncher") && WaitForSingleObject(m, 5000) != WAIT_TIMEOUT;
         }
-        if (i == 150) { fail("Lair is already running."); return false; }
+        if (i == 150) { fail("Lair is already running.", EXIT_LAIR_RUNNING); return false; }
     }
     return true;
 }
 
-/* A program without a console has nowhere to print to: what it says goes to a file in the data folder. */
-static void log_to(const fs::path& file)
+/* A program without a console has nowhere to print to: what it says goes to logs\lair.log in the data folder, beside
+ * those of the last four starts. */
+static void log_to(const fs::path& dir)
 {
-    const bool heard = _get_osfhandle(_fileno(stderr)) >= 0;       /* there is a console, or the output is redirected */
-    if (heard || !_wfreopen(file.c_str(), L"w", stderr)) return;
+    if (!lair_hosted() && _get_osfhandle(_fileno(stderr)) >= 0) return;       /* there is a console, or the output is redirected */
+    const auto name = [&](int i) { return dir / (i ? "lair." + std::to_string(i) + ".log" : std::string("lair.log")); };
+    std::error_code ec; fs::create_directories(dir, ec);
+    for (int i = 4; i > 0; i--) fs::rename(name(i - 1), name(i), ec);
+    if (!_wfreopen(name(0).c_str(), L"w", stderr)) return;
     FILE* const out = _wfreopen(L"NUL", L"w", stdout); if (out) _dup2(_fileno(stderr), _fileno(out));
 }
 
@@ -195,21 +230,27 @@ int main(int argc, char** argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     SetThreadDescription(GetCurrentThread(), L"game main");
 
-    std::string elf = argc > 1 ? argv[1] : "";
+    const Options opt = options(argc, argv); std::string elf = opt.elf;
+    if (!opt.bad.empty()) return fail(("Unknown option: " + opt.bad).c_str(), EXIT_LAIR_USAGE);
+    if (opt.prepare && !only_one(opt.data, false)) { puts("Lair is already running, or its setup is. Close it and try again."); return EXIT_LAIR_IMPORT; }
+    if (opt.prepare) return lair_prepare(opt.data, opt.game, opt.program);
     if (elf.empty()) {
         /* Windows N comes without it, and the films are decoded with it. */
         if (!LoadLibraryW(L"mfplat.dll") || !LoadLibraryW(L"mfreadwrite.dll"))
-            return fail("Windows is missing its Media Feature Pack, which the game's films need. Add it in Settings, System, Optional features, and start Lair again.");
-        const fs::path d = exe_dir() / "data";
-        if (!only_one(d)) return 0;
+            return fail("Windows is missing its Media Feature Pack, which the game's films need. Add it in Settings, System, Optional features, and start Lair again.", EXIT_LAIR_NO_MEDIA);
+        const fs::path& d = opt.data; { std::error_code ec; fs::create_directories(d, ec); }
+        if (!only_one(d)) return lair_hosted() ? EXIT_LAIR_RUNNING : 0;
+        /* A launcher that names the folder has its own setup (--prepare); without it the window below is the setup. */
+        if (lair_hosted() && opt.named && !import_ready(d)) return fail("The game's files are missing or damaged.", EXIT_LAIR_NO_GAME);
         if (!lair_launcher(d)) return 0;               /* the first start: the game comes from the player's disc */
         std::error_code ec; fs::create_directories(d / "save", ec); fs::create_directories(d / "cache", ec);
-        log_to(d / "lair.log");
+        log_to(d / "logs");
+        if (opt.own_data) lair_default_env("LAIR_INI", (d / "Lair.ini").string().c_str());      /* an update replaces what is beside the program */
         elf = (d / "EBOOT.elf").string();
         lair_default_env("PS3_VFS_ROOT", (d / "disc").string().c_str());
         lair_default_env("PS3_GAMEDATA_ROOT", (d / "save").string().c_str());
         lair_default_env("PS3_HDD1_ROOT", (d / "cache").string().c_str());
-        lair_default_env("PS3RECOMP_DXBC_CACHE", (d / "shaders").string().c_str());      /* what the renderer has compiled, for the next start */
+        lair_default_env("PS3RECOMP_DXBC_CACHE", (opt.own_data ? d / "cache" / "shaders" : d / "shaders").string().c_str());      /* what the renderer has compiled, for the next start */
         lair_default_env("PS3RECOMP_GUEST_LIST", "0");      /* a developer's list, read at every start and used by nothing here */
         SetCurrentDirectoryW(d.c_str());
     }
@@ -221,9 +262,9 @@ int main(int argc, char** argv)
     AddVectoredExceptionHandler(1, vm_commit_fault);
     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
     ppu_vm_size = 0;                       /* every guest address is backed: no bounds check needed */
-    if (!vm_base) return fail("Could not reserve memory for the game. Close other programs and try again.");
+    if (!vm_base) return fail("Could not reserve memory for the game. Close other programs and try again.", EXIT_LAIR_NO_MEMORY);
     const uint32_t entry = ppu_load_elf(elf.c_str());
-    if (!entry) return fail("The game program could not be loaded. To reimport it, move data\\EBOOT.elf aside and restart Lair. Keep data\\save for your saved games.");
+    if (!entry) return fail("The game program could not be loaded. To reimport it, move data\\EBOOT.elf aside and restart Lair. Keep data\\save for your saved games.", EXIT_LAIR_NO_GAME);
     vm_watch_init(vm_base, VM_SIZE);       /* from here on: the program's own loading is done */
     ppu_vfs_root = getenv("PS3_VFS_ROOT") ? getenv("PS3_VFS_ROOT") : ".";
     cellGame_init_from_paramsfo((std::string(ppu_vfs_root) + "/PS3_GAME/PARAM.SFO").c_str());

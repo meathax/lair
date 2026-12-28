@@ -5,6 +5,7 @@
  * next vblank. A plain Sleep/GetTickCount clock rounds 16.67 ms to 16 and wakes up to a millisecond late, which shows as
  * uneven frames. */
 #include "lair.h"
+#include "launcher.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,10 +103,11 @@ static void no_renderer(void)
 {
     MSG quit; while (PeekMessageW(&quit, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {}       /* from the window of the failed start: it would close the message box */
     const char* const hidden = getenv("RSX_WINDOW_HIDDEN");
-    if (!hidden || !*hidden || *hidden == '0')
+    if (!lair_hosted() && (!hidden || !*hidden || *hidden == '0'))
         MessageBoxA(NULL, "Lair needs a graphics card and driver with Direct3D 12.\nUpdate the graphics driver and try again.", "Lair",
                     MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
-    TerminateProcess(GetCurrentProcess(), 1);                 /* not exit(): the game's threads are running */
+    fflush(NULL);
+    TerminateProcess(GetCurrentProcess(), EXIT_LAIR_NO_D3D12);                 /* not exit(): the game's threads are running */
 }
 
 static DWORD WINAPI clock_thread(LPVOID)

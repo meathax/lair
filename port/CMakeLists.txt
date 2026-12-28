@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(Lair VERSION 0.1.0 LANGUAGES C CXX DESCRIPTION "Lair (PS3, BCUS98112) recompiled for Windows")
-# The game's code is NOT in this folder. tools/lift.py generates it from the user's own disc into LIFT_DIR
-# (ppu/ and spu/); see docs. Only this project's own source and the MIT ps3recomp-ce runtime (sdk/) live here.
+# The game's code is NOT in this folder. tools/lift_ppu.py and lift_spu.py make it from your own disc into LIFT_DIR
+# (ppu/ and spu_mix/); see README.md. Only this project's own source and the MIT ps3recomp-ce runtime (sdk/) live here.
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -20,7 +20,7 @@ option(LAIR_DEV "Developer build: symbols, console, diagnostics harness; OFF: th
 set(LAIR_X86_LEVEL "x86-64-v3" CACHE STRING "-march for the port, the lifted code and the runtime's SPU code")
 
 if(NOT EXISTS "${PPU_DIR}/ppu_recomp.h")
-    message(FATAL_ERROR "No ppu_recomp.h in ${PPU_DIR}: run tools/lift.py on your own EBOOT first")
+    message(FATAL_ERROR "No ppu_recomp.h in ${PPU_DIR}: run port/tools/lift_ppu.py on your own EBOOT first (README.md)")
 endif()
 
 set(PS3RECOMP_DEBUG_INFO ${LAIR_DEV} CACHE BOOL "" FORCE)
@@ -145,6 +145,6 @@ add_custom_command(TARGET Lair POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_
 if(LAIR_DEV)
     target_link_options(Lair PRIVATE /DEBUG /PDBALTPATH:Lair.pdb)
 else()
-    set_target_properties(Lair PROPERTIES WIN32_EXECUTABLE ON)      # no console window; what it prints goes to data/lair.log
+    set_target_properties(Lair PROPERTIES WIN32_EXECUTABLE ON)      # no console window; what it prints goes to data/logs/lair.log
     target_link_options(Lair PRIVATE /ENTRY:mainCRTStartup)
 endif()
