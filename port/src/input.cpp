@@ -13,7 +13,6 @@
 #include "ui.h"
 #include "camera.h"
 #include "tune.h"
-#include "lockon.h"
 #include <windows.h>
 #include <math.h>
 #include <stdio.h>
@@ -403,14 +402,12 @@ void func_0032F570(ppu_context* ctx)
         }
         uint8_t on = r.kind == 1 ? h.lt > .1f && !let_go : (held & r.mask) != 0, edge = 0;
         if (!original && ground && (held & H_R3) && !strcmp(r.name, "cameraGetBehind")) on = 1;
-        if (!muted && r.name[0] == 'L' && !strcmp(r.name, "LockTarget")) on = lair_lock_button(ctx, on, (went & r.mask) != 0);
         if (on && !hit[i].was) { if (blocked) on = 0; else edge = 1; }
         if (r.mask == (H_A | H_RT) && r.name[0] == 'F' && !original) {                 /* one press is one beat of the wings: held, they go on beating */
             if (edge) c->flap = c->used; else if (on && c->used - c->flap > (uint64_t)TUNE("flapevery", 480)) on = 0;
         }
         if (ready && r.mask == c->pend) on = edge = state != 3;
-        const float own_brake = r.kind == 1 && flight && !original && !let_go ? lair_camera_brake() : 0; if (own_brake > .05f) on = 1;
-        if (kind == 3) { g_wf(n + 0x28, on ? (r.kind == 1 ? (own_brake > h.lt ? own_brake : h.lt) : 1.0f) : 0.0f); vm_base[n + 0x2C] = on; vm_base[n + 0x2D] = edge; }
+        if (kind == 3) { g_wf(n + 0x28, on ? (r.kind == 1 ? h.lt : 1.0f) : 0.0f); vm_base[n + 0x2C] = on; vm_base[n + 0x2D] = edge; }
         else { vm_base[n + 0x28] = on; vm_base[n + 0x29] = edge; }
     }
 }
@@ -424,14 +421,12 @@ void func_00355C70(ppu_context* ctx)
     float dt = (float)ctx->fpr[1]; dt = dt < .001f ? .001f : dt > .1f ? .1f : dt;
     func_00355C70_lifted(ctx);
     if (pad) return;
-    { const float up = lair_set[S_INVERT_FLY] ? -g_rf(in + 0x2C8) : g_rf(in + 0x2C8); lair_stick = { fabsf(g_rf(in + 0x2D4)) > .02f, fabsf(up) > .02f, up < 0 ? -up : 0 }; }
+    lair_stick = { fabsf(g_rf(in + 0x2D4)) > .02f, fabsf(g_rf(in + 0x2C8)) > .02f };
     /* The game's own levelling out (beyond these angles of climb and dive, abruptly) is left to flight.cpp. */
     static uint32_t who; static float lo, hi; const float l = g_rf(ctl + 0x52C), u = g_rf(ctl + 0x530);
     const bool changed = who != ctl;
     if (changed || l != -90 || u != 90) { who = ctl; lo = l; hi = u; }
     const bool own = lair_set[S_CONTROLS] != 0; g_wf(ctl + 0x52C, own ? -90 : lo); g_wf(ctl + 0x530, own ? 90 : hi);
-    /* How long the lock button has been down: let go within .4 s the game would keep the lock on. Here it ends with the button. */
-    if (own) g_wf(ctl + 0x590, 1);
     float turn = g_rf(in + 0x2D4), pitch = g_rf(in + 0x2C8); if (lair_set[S_INVERT_FLY]) pitch = -pitch;
     static float ease, ease_v, climb, climb_v; const uint32_t state = g_r32(ctl + 0x574), grip = g_r32(ctl + 0xCCC);
     const bool fly = own && (state == 0 || state == 3 || state == 6 || state == 7) && (grip == 0 || grip == 6);
@@ -453,7 +448,7 @@ void func_00355C70(ppu_context* ctx)
             const float w = m < .7f ? (m - .3f) / .4f : 1, length = hypotf(turn, pitch), a = fabsf(turn) / length, b = fabsf(pitch) / length;
             turn *= 1 - w * (1 - smooth((a - .05f) / .09f)); pitch *= 1 - w * (1 - smooth((b - TUNE("cross", .08f)) / .14f));
         }
-        const bool use_t = fabsf(turn) > .02f, use_p = fabsf(pitch) > .02f; float dive = pitch < 0 ? -pitch : 0;
+        const bool use_t = fabsf(turn) > .02f, use_p = fabsf(pitch) > .02f;
         /* The push eases in, and a turn eases out while the wings come level: the longer the more the dragon is banked. */
         auto follow = [dt](float& v, float& speed, float goal, float time) {
             const float w = 2 / time, d = v - goal, q = (speed + w * d) * dt, e = expf(-w * dt); speed = (speed - w * q) * e; v = goal + (d + q) * e; };
@@ -470,9 +465,8 @@ void func_00355C70(ppu_context* ctx)
         follow(climb, climb_v, pitch, pitch * climb < 0 ? .035f : fabsf(pitch) >= fabsf(climb) ? TUNE("easepitch", .055f) * fine : .025f);
         if (pitch == 0 && fabsf(climb) < .004f) climb = climb_v = 0;
         turn = ease; pitch = climb;
-        const bool helped = lair_camera_steer(&turn, &pitch);                      /* the mouse or the lock-on steers */
-        if (helped && lair_camera_steers()) dive = pitch < 0 ? -pitch : 0;
-        lair_stick = { use_t || helped, use_p || helped, dive };
+        const bool helped = lair_camera_steer(&turn, &pitch);
+        lair_stick = { use_t || helped, use_p || helped };
         /* The steepest climb and dive (60 degrees) are reached softly. */
         const float most = g_rf(g_r32(ctl + 0x24) + 8) * .0174533f, at = g_rf(ctl + 0x4F0), room = (pitch > 0 ? most + at : most - at) / .22f;
         pitch *= room < .04f ? .04f : room < 1 ? room : 1;

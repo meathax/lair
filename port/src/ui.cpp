@@ -28,7 +28,7 @@ static const Page k_pages[] = {
     { "Display",  { S_DISPLAY, S_WINDOW, S_RESOLUTION, S_FPS, S_VSYNC, S_ASPECT, S_HDR, S_HDR_WHITE } },
     { "Graphics", { S_AA, S_SHARPNESS, S_ANISO, S_SHADOWS, S_MOTION_BLUR, S_DOF, S_BLOOM, S_FOV } },
     { "Camera",   { S_CAMERA, S_LOOK_SPEED, S_MOUSE_SPEED, S_LOOK_DIST, S_LOOK_BACK, S_LOCK_VIEW, S_SHAKE, S_INVERT_LOOK } },
-    { "Flight",   { S_CONTROLS, S_TURN_SPEED, S_INVERT_FLY, S_AUTO_LEVEL, S_MOUSE_STEER, S_LOCK_MODE, S_LOCK_STEER } },
+    { "Flight",   { S_CONTROLS, S_TURN_SPEED, S_INVERT_FLY, S_AUTO_LEVEL, S_MOUSE_STEER } },
     { "Controls", { S_CONTROLS, ACT_BUTTONS, S_RUMBLE, S_DEADZONE, S_CURVE } },
     { "System",   { S_VOLUME, S_MUTE_BACK, S_PAUSE_BACK, S_SKIP_INTRO, S_SHOW_FPS, ACT_RESET, ACT_QUIT } },
 };
@@ -38,7 +38,7 @@ static const char* needs(int id)
     if (lair_set[S_HDR] && id == S_SHARPNESS) return "Only in SDR.";
     const bool cam = !lair_set[S_CAMERA], ctl = !lair_set[S_CONTROLS];
     if (cam && (id == S_LOOK_SPEED || id == S_LOOK_DIST || id == S_LOOK_BACK || id == S_LOCK_VIEW || id == S_SHAKE || id == S_MOUSE_STEER)) return "Only with the Enhanced flight camera.";
-    if (ctl && (id == S_TURN_SPEED || id == S_AUTO_LEVEL || id == S_MOUSE_STEER || id == S_LOCK_MODE || id == S_LOCK_STEER || id == S_SHAKE)) return "Only with the Enhanced flight controls.";
+    if (ctl && (id == S_TURN_SPEED || id == S_AUTO_LEVEL || id == S_MOUSE_STEER || id == S_SHAKE)) return "Only with the Enhanced flight controls.";
     return nullptr;
 }
 enum { N_PAGES = sizeof k_pages / sizeof k_pages[0] };

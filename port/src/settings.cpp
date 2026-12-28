@@ -13,7 +13,6 @@ extern "C" { extern int g_rsx_aa, g_rsx_aniso, g_rsx_sharpness; extern volatile 
 
 static const char* const n_off_on[] = { "Off", "On" };
 static const char* const n_style[] = { "Original", "Enhanced" };
-static const char* const n_hold_toggle[] = { "Hold", "Toggle" };
 static const char* const n_display[] = { "Windowed", "Borderless", "Full Screen" };
 static const char* const n_window[] = { "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3200 x 1800", "3840 x 2160" };
 static const char* const n_resolution[] = { "Match the Screen", "1280 x 720 (PS3)", "1920 x 1080", "2560 x 1440", "3840 x 2160", "5120 x 2880", "7680 x 4320" };
@@ -45,7 +44,7 @@ const SettingDef lair_setting_defs[S_COUNT] = {
     { "field_of_view", 10, -10, 40, 2, "Field of View", "Shows more of the world at once.", nullptr, "%+d" },
 
     { "camera", 1, 0, 1, 1, "Flight Camera", "With Enhanced, tap R3 to centre the view or hold it to find the objective. Original uses the PS3 camera.", n_style },
-    { "controls", 1, 0, 1, 1, "Flight Controls", "Enhanced: quick turning, smart lock-on, R2 to fly faster. Original: the flight of the PS3 game, with buttons for its motion moves.", n_style },
+    { "controls", 1, 0, 1, 1, "Flight Controls", "Enhanced: quick turning and R2 to fly faster. Original: the flight of the PS3 game, with buttons for its motion moves.", n_style },
     { "camera_speed", 100, 25, 300, 5, "Camera Speed", "How fast the right stick turns the camera.", nullptr, "%d%%" },
     { "camera_distance", 125, 70, 180, 5, "Camera Distance", "How far the camera stays behind your dragon.", nullptr, "%d%%" },
     { "camera_returns", 1, 0, 1, 1, "Camera Returns", "The camera swings back behind the dragon a moment after you stop moving it. Off: only R3 does that.", n_off_on },
@@ -54,9 +53,7 @@ const SettingDef lair_setting_defs[S_COUNT] = {
     { "invert_flight", 0, 0, 1, 1, "Flight Up / Down", "Normal: pull back to climb, push forward to dive.", n_invert },
     { "auto_level", 1, 0, 1, 1, "Level Out", "The dragon levels out when you let go of the stick. Off: it keeps its climb or dive, as on PS3.", n_off_on },
     { "mouse_steers", 1, 0, 1, 1, "Mouse Flight", "On: the dragon flies where you look with the mouse. Off: the mouse only looks around.", n_off_on },
-    { "lock_on_toggle", 0, 0, 1, 1, "Lock-On", "Hold: locked while you hold the button. Toggle: a press locks on, another lets go.", n_hold_toggle },
-    { "lock_on_camera", 1, 0, 1, 1, "Lock-On Camera", "Track the target. With Enhanced controls, flick to switch, tap R3 to cycle enemies or hold R3 to look ahead.", n_off_on },
-    { "lock_on_steering", 0, 0, 1, 1, "Lock-On Steering", "The dragon turns towards the locked target by itself while you leave the stick alone.", n_off_on },
+    { "lock_on_camera", 1, 0, 1, 1, "Lock-On Camera", "Follow the game's locked target. With Enhanced controls, hold R3 to look ahead.", n_off_on },
     { "camera_shake", 100, 0, 100, 25, "Camera Shake", "How much the view shakes for a moment when you are hit.", nullptr, "%d%%" },
 
     { "rumble", 100, 0, 100, 10, "Vibration", "The strength of the controller's motors.", nullptr, "%d%%" },
