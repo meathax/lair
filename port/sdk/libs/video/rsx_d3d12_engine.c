@@ -781,6 +781,73 @@ static float eng_obj_fx(u32 handle)
     return o->shadow ? eng_target_fx(o->gw, o->gh, 1) : s_scale;
 }
 
+/* ---- keeping the card's memory ----------------------------------------------
+ *
+ * When other programs fill the card, Windows moves somebody's memory out to
+ * the PC's. If that is ours every draw reads over PCIe and a scene that ran at
+ * 60 frames runs at one; measured: 217 of 2078 MB still on the card. Two
+ * things tell Windows otherwise: what a frame cannot do without (targets,
+ * depth, texture heaps, vertex pages) has a high residency priority, and what
+ * we use is reserved, as far as the system lets a program reserve.
+ * RSX_KEEP_VRAM=0: neither. */
+static IDXGIAdapter3* s_vram_adapter;
+static int s_keep_vram = -1;
+
+static int eng_keep_vram(void)
+{
+    if (s_keep_vram < 0) { const char* e = getenv("RSX_KEEP_VRAM"); s_keep_vram = !(e && *e == '0'); }
+    return s_keep_vram;
+}
+
+static void eng_keep(void* pageable)
+{
+    if (!pageable || !eng_keep_vram()) return;
+    ID3D12Device1* d1 = NULL;
+    if (FAILED(CALL(s_dev, QueryInterface, &IID_ID3D12Device1, (void**)&d1))) return;
+    ID3D12Pageable* const one = (ID3D12Pageable*)pageable;
+    const D3D12_RESIDENCY_PRIORITY high = D3D12_RESIDENCY_PRIORITY_HIGH;
+    CALL(d1, SetResidencyPriority, 1, &one, &high);
+    RELEASE(d1);
+}
+
+static void eng_vram_init(void)
+{
+    IDXGIFactory4* f = NULL; LUID luid;
+    if (!eng_keep_vram() || s_vram_adapter || FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&f))) return;
+    CALL(s_dev, GetAdapterLuid, &luid);
+    if (FAILED(CALL(f, EnumAdapterByLuid, luid, &IID_IDXGIAdapter3, (void**)&s_vram_adapter))) s_vram_adapter = NULL;
+    RELEASE(f);
+}
+
+/* Once a second, from the presenting thread. */
+static void eng_vram_tick(void)
+{
+    static ULONGLONG next; static u64 reserved; static int over;
+    const ULONGLONG now = GetTickCount64();
+    if (!s_vram_adapter || now < next) return;
+    next = now + 1000;
+    DXGI_QUERY_VIDEO_MEMORY_INFO v = {0}, h = {0};
+    if (FAILED(CALL(s_vram_adapter, QueryVideoMemoryInfo, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &v))) return;
+    /* CurrentUsage is what we asked to have on the card, there or not. In steps of 64 MB, and never
+     * smaller: a level that ends is followed by another. */
+    u64 want = (v.CurrentUsage + ((u64)128 << 20) - 1) & ~(((u64)64 << 20) - 1);
+    if (want > v.AvailableForReservation) want = v.AvailableForReservation;
+    if (want > reserved && SUCCEEDED(CALL(s_vram_adapter, SetVideoMemoryReservation, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want)))
+        reserved = want;
+    const int is_over = v.CurrentUsage > v.Budget;
+    if (is_over != over) {
+        over = is_over;
+        CALL(s_vram_adapter, QueryVideoMemoryInfo, 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &h);
+        fprintf(stderr, "[vram] %s: using %llu MB of a budget of %llu MB, %llu MB reserved, %llu MB in the PC's memory\n",
+                over ? "the card is full, expect a low frame rate (close other programs or lower the resolution)" : "enough again",
+                (unsigned long long)(v.CurrentUsage >> 20), (unsigned long long)(v.Budget >> 20),
+                (unsigned long long)(reserved >> 20), (unsigned long long)(h.CurrentUsage >> 20));
+    }
+    { static int on = -1; if (on < 0) on = getenv("RSX_VRAM_LOG") ? 1 : 0;
+      if (on) fprintf(stderr, "[vram] use %llu budget %llu reserved %llu reservable %llu MB\n", (unsigned long long)(v.CurrentUsage >> 20),
+                      (unsigned long long)(v.Budget >> 20), (unsigned long long)(reserved >> 20), (unsigned long long)(v.AvailableForReservation >> 20)); }
+}
+
 /* RSX_MEMLOG=1: every buffer of 1 MB or more the engine creates, with its heap type, the source line that
  * asked and a running total per type (where the process's committed memory goes; CPU-visible UPLOAD and
  * READBACK buffers are committed system memory). */
@@ -801,6 +868,7 @@ static ID3D12Resource* make_buffer_at(D3D12_HEAP_TYPE type, u64 bytes, D3D12_RES
     if (FAILED(CALL(s_dev, CreateCommittedResource, &hp, D3D12_HEAP_FLAG_NONE, &bd, st, NULL,
                     &IID_ID3D12Resource, (void**)&r)))
         return NULL;
+    if (bytes >= (1u << 20) && type != D3D12_HEAP_TYPE_UPLOAD && type != D3D12_HEAP_TYPE_READBACK) eng_keep(r);
     return r;
 }
 
@@ -822,6 +890,7 @@ static ID3D12Resource* make_texture(DXGI_FORMAT fmt, u32 w, u32 h, u32 mips, u32
         if (n < 16 && ++n) fprintf(stderr, "[rsx engine/d3d12] texture %ux%u fmt %d failed: 0x%08lX\n", w, h, (int)fmt, (long)hr);
         return NULL;
     }
+    if (flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) eng_keep(r);
     return r;
 }
 
@@ -982,6 +1051,7 @@ static ID3D12Resource* make_placed_texture(DXGI_FORMAT fmt, u32 w, u32 h, u32 mi
         hd.SizeInBytes = TEX_HEAP_BYTES; hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
         hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
         if (FAILED(CALL(s_dev, CreateHeap, &hd, &IID_ID3D12Heap, (void**)&t->heap))) { t->heap = NULL; return NULL; }
+        eng_keep(t->heap);
         if (getenv("RSX_MEMLOG")) fprintf(stderr, "[memlog] texture heap %u (64 MB, default)\n", i + 1);
         if (i == s_ntheap) s_ntheap++;
         mem_fresh(&t->m, TEX_HEAP_BYTES);
@@ -3255,6 +3325,7 @@ static int eng_init_device(u32 width, u32 height)
                 s_stage_align, s_texture_align);
     }
     eng_where_init();
+    eng_vram_init();
     D3D12_COMMAND_QUEUE_DESC qd = {0}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     /* RSX_QUEUE_PRIORITY=high: ahead of the work of other programs. A frame is
      * a few milliseconds of work, but behind a program that keeps the GPU busy
@@ -5179,6 +5250,7 @@ static int eng_ms_make(u32 h)
         o->ms = NULL;
         return 0;
     }
+    eng_keep(o->ms);
     o->ms_state = st;
     { static u32 logs; if (logs < 16) { logs++;
         fprintf(stderr, "[RSX d3d12] MSAA x%u twin: %s target guest %ux%u (%ux%u)\n", s_ms_n,
@@ -7943,6 +8015,7 @@ static void eng_present(void* user, u32 surface)
 {
     (void)user;
     eng_debug_drain();
+    eng_vram_tick();
     { static int on = -1; static unsigned n = 0;
       if (on < 0) on = getenv("RSX_OBJ_STATS") ? 1 : 0;
       if (on && (++n % 600) == 0) {
@@ -8051,7 +8124,7 @@ static void eng_release_device(void)
     if (s_fence_event) { CloseHandle(s_fence_event); s_fence_event = NULL; }
     RELEASE(s_fence); s_fence_value = s_fence_exec = 0; s_fence_sub = 0;
     RELEASE(s_backbuf_rtv_heap); RELEASE(s_offscreen);
-    RELEASE(s_infoq);
+    RELEASE(s_infoq); RELEASE(s_vram_adapter);
     RELEASE(s_queue); RELEASE(s_dev);
     if (s_hwnd) {
         rsx_host_mouse_detach();
