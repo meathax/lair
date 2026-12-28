@@ -4,7 +4,7 @@ param([switch]$Harness, [switch]$Reconfigure, [switch]$Release, [string]$Dir = $
 . $PSScriptRoot\env.ps1 *> $null
 # background shells start BelowNormal, which Windows keeps on the E-cores; children inherit this
 (Get-Process -Id $PID).PriorityClass = 'Normal'
-$b = "$LairRoot\build\$Dir"
+$b = "$LairRoot\build\$Dir"; New-Item -ItemType Directory -Force $b | Out-Null
 if ($Pgo -ne 'GEN') { $Pgo = if (Test-Path $Pgo) { (Resolve-Path $Pgo).Path -replace '\\', '/' } else { '' } }
 $dev = if ($Release) {'OFF'} else {'ON'}
 # (a folder that was set up for the other form is set up again)
