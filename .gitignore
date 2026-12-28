@@ -1,11 +1,80 @@
-# Only source code. Everything at the top is left out unless it is named here:
+# Only the source a build needs, the README and its pictures. Everything at the top is left out unless it is named here:
 # rom/, work/ and build/ hold the game or things made from it, tools/ and reference/ are other people's projects.
 /*
 !/.gitignore
 !/README.md
-!/docs/
+!/recomplauncher.json
 !/port/
 !/scripts/
+!/screenshots/
+
+# Tests, notes and developer tools stay on the developer's PC
+/port/art/
+/port/sdk/*
+!/port/sdk/CMakeLists.txt
+!/port/sdk/LICENSE
+!/port/sdk/include/
+!/port/sdk/libs/
+!/port/sdk/runtime/
+!/port/sdk/third_party/
+!/port/sdk/tools/
+/port/sdk/include/ps3emu/module.h
+/port/sdk/libs/audio/audio_ring.h
+/port/sdk/libs/network/psnr/README.md
+/port/sdk/libs/video/rsx_d3d12_shaders.h
+/port/sdk/libs/video/rsx_host_surface.h
+/port/sdk/libs/video/rsx_test_programs.h
+/port/sdk/libs/video/rsx_texture_formats.h
+/port/sdk/libs/video/rsx_vk_thread.h
+/port/sdk/libs/video/rsx_vulkan_backend.h
+/port/sdk/libs/video/vulkan/
+/port/sdk/runtime/diagnostics/
+/port/sdk/runtime/host/
+/port/sdk/runtime/memory/vm_watch.c
+/port/sdk/runtime/memory/vm_watch.h
+/port/sdk/runtime/platform/host_fiber.h
+/port/sdk/runtime/platform/host_fiber_aarch64.S
+/port/sdk/runtime/platform/host_fiber_aarch64.c
+/port/sdk/runtime/platform/host_fiber_ctx.h
+/port/sdk/runtime/platform/msvc_compat.h
+/port/sdk/runtime/platform/posix_sem.h
+/port/sdk/runtime/ppu/ppu_ops.h
+/port/sdk/runtime/spu/spu_task_pool.h
+/port/sdk/third_party/at3_stub/
+/port/sdk/third_party/smaa/
+/port/sdk/tools/*
+!/port/sdk/tools/elf_parser.py
+!/port/sdk/tools/find_spu_functions.py
+!/port/sdk/tools/gen_hle_nids.py
+!/port/sdk/tools/lift_jobmods.py
+!/port/sdk/tools/nid_database.py
+!/port/sdk/tools/ppu_disasm.py
+!/port/sdk/tools/ppu_lifter.py
+!/port/sdk/tools/ppu_loader.py
+!/port/sdk/tools/ppu_nv_dirty.py
+!/port/sdk/tools/spu_disasm.py
+!/port/sdk/tools/spu_lifter.py
+!/port/sdk/tools/spu_regcache.py
+!/port/sdk/tools/spu_whole.py
+!/port/sdk/tools/wrap_spu_elf.py
+/port/third_party/sdl3/include/SDL3/SDL_copying.h
+/port/third_party/sdl3/include/SDL3/SDL_intrin.h
+/port/third_party/sdl3/include/SDL3/SDL_main.h
+/port/third_party/sdl3/include/SDL3/SDL_main_impl.h
+/port/third_party/sdl3/include/SDL3/SDL_revision.h
+/port/third_party/sdl3/include/SDL3/SDL_vulkan.h
+/port/tools/test_port.cpp
+/port/tools/test_spu_native.c
+/scripts/*
+!/scripts/package.py
+!/scripts/build.ps1
+!/scripts/env.ps1
+/port/sdk/**/tests/
+/port/sdk/**/*metal*
+/port/sdk/**/*.m
+/port/third_party/sdl3/include/SDL3/SDL_test*.h
+/port/third_party/sdl3/include/SDL3/SDL_opengl*.h
+/port/third_party/sdl3/include/SDL3/SDL_egl.h
 
 # Nothing built, no data
 *.exe
@@ -32,3 +101,4 @@ __pycache__/
 *.f5*
 *.igui
 *.textmunger
+!/screenshots/
