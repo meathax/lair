@@ -16,6 +16,7 @@ void func_004E00C0_lifted(ppu_context* ctx);
 void func_0054419C_lifted(ppu_context* ctx);
 void func_0054945C_lifted(ppu_context* ctx);
 void func_003C5390_lifted(ppu_context* ctx);
+void func_00010FBC_lifted(ppu_context* ctx);
 
 static thread_local bool t_combine;
 void func_004CF308(ppu_context* ctx) { t_combine = true; func_004CF308_lifted(ctx); t_combine = false; }
@@ -33,6 +34,14 @@ void func_004E00C0(ppu_context* ctx)
         }
     }
     func_004E00C0_lifted(ctx);
+}
+
+/* No heat haze. Before the game draws it, GAMEheatHazeVisitor looks at what is in view (object flag 0x80: a strip along the
+ * horizon of some levels, fireballs, dragons) until this says "found" (visitor +4, returns 0 to stop looking). Only then is
+ * the picture copied at half size and drawn back wavering. Here the search ends at once with nothing found. */
+void func_00010FBC(ppu_context* ctx)
+{
+    ctx->gpr[3] = 0;
 }
 
 /* ---- field of view and picture shape ------------------------------------------------------------------------------
