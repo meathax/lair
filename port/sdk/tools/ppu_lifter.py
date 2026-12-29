@@ -444,21 +444,33 @@ static inline void ppu_dcbt(const uint8_t* base, uint64_t ea)
 
 /* Float->int conversion per Book I 4.6.7: SATURATE out-of-range (positive
  * overflow => max, negative => min, NaN => min) and honor the rounding mode
- * (rn=1: FPSCR default round-to-nearest-even via nearbyint; rn=0: the z
- * forms truncate). A plain C cast here is UB on overflow/NaN and MSVC
- * sign-flips positive overflow to INT_MIN on x86. */
-static inline uint32_t ppu_f2i32(double v, int rn)
+ * (PPU_RN: the FPSCR's RN field, which the compiler's inlined floor() and
+ * ceil() set for one fctid with mtfsb1/mtfsb0; PPU_RZ: the z forms truncate).
+ * A plain C cast here is UB on overflow/NaN and MSVC sign-flips positive
+ * overflow to INT_MIN on x86. */
+#define PPU_RZ 1u
+#define PPU_RN (ctx->fpscr & 3u)
+static inline double ppu_round(double v, uint32_t rn)
+{
+    switch (rn) {
+    case 0:  return nearbyint(v);
+    case 1:  return trunc(v);
+    case 2:  return ceil(v);
+    default: return floor(v);
+    }
+}
+static inline uint32_t ppu_f2i32(double v, uint32_t rn)
 {
     if (v != v) return 0x80000000u;
-    double r = rn ? nearbyint(v) : trunc(v);
+    double r = ppu_round(v, rn);
     if (r >= 2147483647.0)  return 0x7FFFFFFFu;
     if (r <= -2147483648.0) return 0x80000000u;
     return (uint32_t)(int32_t)r;
 }
-static inline uint64_t ppu_f2i64(double v, int rn)
+static inline uint64_t ppu_f2i64(double v, uint32_t rn)
 {
     if (v != v) return 0x8000000000000000ULL;
-    double r = rn ? nearbyint(v) : trunc(v);
+    double r = ppu_round(v, rn);
     if (r >= 9223372036854775807.0)  return 0x7FFFFFFFFFFFFFFFULL;
     if (r <= -9223372036854775808.0) return 0x8000000000000000ULL;
     return (uint64_t)(int64_t)r;
@@ -3199,15 +3211,14 @@ class PPULifter:
 
         # Book I 4.6.7 float->int: SATURATE (>max => max, <min => min,
         # NaN => min) and fctiw/fctid round per FPSCR[RN] (default nearest-
-        # even) where the z forms truncate. A plain C cast is UB on
-        # NaN/inf/overflow (MSVC: sign-flips positive overflow). Helpers in
-        # the preamble (ppu_f2i32/ppu_f2i64; nearbyint = host default
-        # rounding = nearest-even, matching the FPSCR default titles
-        # normally never change).
+        # even; an inlined floor()/ceil() changes it around the fctid) where
+        # the z forms truncate. A plain C cast is UB on NaN/inf/overflow
+        # (MSVC: sign-flips positive overflow). Helpers in the preamble
+        # (ppu_f2i32/ppu_f2i64).
         if mn_base in ("fctiw", "fctiwz"):
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
-            rn = 0 if mn_base.endswith("z") else 1
+            rn = "PPU_RZ" if mn_base.endswith("z") else "PPU_RN"
             # The whole doubleword is written: the word result sign-extended (the
             # high word is undefined by the ISA; RPCS3 sign-extends). Keeping
             # FRT's old high word made a converted 2^52 look untouched.
@@ -3217,7 +3228,7 @@ class PPULifter:
         if mn_base in ("fctid", "fctidz"):
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
-            rn = 0 if mn_base.endswith("z") else 1
+            rn = "PPU_RZ" if mn_base.endswith("z") else "PPU_RN"
             return (f"{{ uint64_t iv = ppu_f2i64(ctx->fpr[{frb}], {rn}); "
                     f"memcpy(&ctx->fpr[{frd}], &iv, 8); }}")
 
