@@ -1061,6 +1061,16 @@ static int s_resv_open_armed;                    /* a note has run */
 static int s_resv_line_open[PPU_RESV_LINE_SLOTS];   /* the same, by line hash */
 static PPU_THREAD_LOCAL ppu_context* t_resv_open_ctx;   /* context this thread counted */
 static PPU_THREAD_LOCAL uint32_t     t_resv_open_line;
+/* A store-load barrier for ordinary memory. A locked instruction is one on
+ * x86 and takes about half as long as the MFENCE a seq_cst fence becomes. */
+static inline void ppu_resv_full_fence(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    __asm__ __volatile__("lock; orl $0, (%%rsp)" ::: "memory", "cc");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 static inline int* ppu_resv_line_slot(uint32_t ea)
 {
     return &s_resv_line_open[(ea >> 7) & (PPU_RESV_LINE_SLOTS - 1u)];
@@ -1098,7 +1108,10 @@ extern "C" void ppu_resv_open_note(ppu_context* ctx, uint32_t ea)
     }
     if (!__atomic_load_n(&s_resv_open_armed, __ATOMIC_RELAXED))
         __atomic_store_n(&s_resv_open_armed, 1, __ATOMIC_SEQ_CST);
+#if !defined(__x86_64__) && !defined(_M_X64)
+    /* On x86 the locked add that raised the count is the barrier already. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 /* ctx's reservation has been consumed (its store-conditional ran). Call only
  * after the conditional store and its breaks. */
@@ -1114,7 +1127,7 @@ static inline bool ppu_resv_line_clear(ppu_context* self, uint32_t ea)
 {
     if (__atomic_load_n(&g_resv_open_active, __ATOMIC_RELAXED) <= 0 ||
         !__atomic_load_n(&s_resv_open_armed, __ATOMIC_RELAXED)) return false;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    ppu_resv_full_fence();
     int* slot = ppu_resv_line_slot(ea);
     const int own = self && t_resv_open_ctx == self && ppu_resv_line_slot(t_resv_open_line) == slot;
     return __atomic_load_n(slot, __ATOMIC_SEQ_CST) <= own;

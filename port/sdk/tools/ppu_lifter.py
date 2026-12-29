@@ -403,11 +403,29 @@ SOURCE_PREAMBLE = """\
 #include "ps3_fma.h"   /* correctly rounded fma without hardware FMA (runtime/ppu/ps3_fma.h) */
 
 /* A cache hint can point outside the mapping, e.g. just past the last
- * object. Form the host address as an integer and never access guest data. */
+ * object. Form the host address as an integer and never access guest data.
+ *
+ * The guest's cache line is 128 bytes and a hint brings in all of it. A host
+ * line may be 64: with one prefetch the second half of every object stayed
+ * out, and a title that prefetches the next object of a list and then tests
+ * a flag at +0x58 still missed on each one. */
 static inline void ppu_dcbtst(const uint8_t* base, uint64_t ea)
 {
 #if defined(__GNUC__) || defined(__clang__)
-    __builtin_prefetch((const void*)((uintptr_t)base + (uint32_t)ea), 1, 3);
+    const uintptr_t line = (uintptr_t)base + ((uint32_t)ea & ~127u);
+    __builtin_prefetch((const void*)line, 1, 3);
+    __builtin_prefetch((const void*)(line + 64), 1, 3);
+#else
+    (void)base;
+    (void)ea;
+#endif
+}
+static inline void ppu_dcbt(const uint8_t* base, uint64_t ea)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    const uintptr_t line = (uintptr_t)base + ((uint32_t)ea & ~127u);
+    __builtin_prefetch((const void*)line, 0, 3);
+    __builtin_prefetch((const void*)(line + 64), 0, 3);
 #else
     (void)base;
     (void)ea;
@@ -3450,7 +3468,7 @@ class PPULifter:
         if mn == "lwarx":
             rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
             ea = f"ctx->gpr[{ra}] + ctx->gpr[{rb}]" if ra != "0" else f"ctx->gpr[{rb}]"
-            note = ("if (g_resv_open_active) ppu_resv_open_note(ctx, (uint32_t)ea); "
+            note = ("ppu_resv_open_note(ctx, (uint32_t)ea); "
                     if self.resv_open_count else "")
             return (f"{{ uint64_t ea = {ea}; {note}"
                     f"ctx->gpr[{rd}] = vm_read32(ea); "
@@ -3472,7 +3490,7 @@ class PPULifter:
         if mn == "ldarx":
             rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
             ea = f"ctx->gpr[{ra}] + ctx->gpr[{rb}]" if ra != "0" else f"ctx->gpr[{rb}]"
-            note = ("if (g_resv_open_active) ppu_resv_open_note(ctx, (uint32_t)ea); "
+            note = ("ppu_resv_open_note(ctx, (uint32_t)ea); "
                     if self.resv_open_count else "")
             return (f"{{ uint64_t ea = {ea}; {note}"
                     f"ctx->gpr[{rd}] = vm_read64(ea); "
@@ -3628,6 +3646,10 @@ class PPULifter:
         if mn == "dcbtst":
             ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1])
             return f"ppu_dcbtst(vm_base, {_xea(ra, rb)});"
+
+        if mn == "dcbt" and len(ops) == 2:
+            ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1])
+            return f"ppu_dcbt(vm_base, {_xea(ra, rb)});"
 
         if mn in ("dcbt", "dcbf", "dcbst", "dcba", "icbi"):
             return f"/* {mn}: cache hint, no-op */;"

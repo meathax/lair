@@ -121,6 +121,9 @@ static void title_defaults(void)
      * jobs. Keep the writer lock, but skip scanning every SPU when none
      * can still hold the line. */
     lair_default_env("PS3RECOMP_SPU_LIVE_HOLDERS", "1");
+    /* The same for the PPU side: a write to such a line, or a store-conditional, looks at one count instead of at every
+     * thread's reservation, most of the time with the writer lock held. Needs code lifted with --resv-open-count. */
+    lair_default_env("PS3RECOMP_PPU_RESV_OPEN_COUNT", "1");
     /* It maps its own memory for the RSX, one page at a time, when asking for a page's offset fails. */
     lair_default_env("GCM_A2O_AUTOMAP", "0");
     /* Its memory copies (streamed textures, the exposure image) are NV0039 on subchannel 1. */

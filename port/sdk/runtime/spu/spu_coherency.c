@@ -484,7 +484,16 @@ __attribute__((weak)) void ppu_resv_break_line(uint32_t ea) { (void)ea; }
  * the race; everything else about a reservation is still only touched by the
  * owning thread or under the lock.
  * ===========================================================================*/
-static inline void spu_coh_writer_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static inline void spu_coh_writer_fence(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    /* A locked instruction is a full barrier for ordinary memory and takes
+     * about half as long as MFENCE. This runs with the lock-line lock held. */
+    __asm__ __volatile__("lock; orl $0, (%%rsp)" ::: "memory", "cc");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 
 static inline int spu_coh_holds(const spu_context* c, uint32_t line)
 {

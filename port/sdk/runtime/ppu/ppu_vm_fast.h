@@ -296,6 +296,20 @@ PPU_VM_INLINE uint8_t* ppu_run_checked(int ok, uint8_t* p, uint8_t* base, uint64
 #define PPU_RW32(k, e, ea, v)  ppu_frame_write32(_rk##k, PPU_RUN_P(k, e, ea), vm_base, (ea), (v))
 #define PPU_RW64(k, e, ea, v)  ppu_frame_write64(_rk##k, PPU_RUN_P(k, e, ea), vm_base, (ea), (v))
 
+/* Look ahead in a list of object pointers: the caller has just read the
+ * pointer at `ea`; fetch what the one `ahead` bytes further on points to, at
+ * +off, 128 bytes. The look-ahead wraps inside ea's own 4 KiB page, which the
+ * read has shown to be mapped, so it cannot fault; past the end of the list,
+ * or wrapped, it fetches something useless and nothing else. No branch and no
+ * select: a new one would unhook the function from its recorded profile. */
+PPU_VM_INLINE void ppu_prefetch_listed(const uint8_t* base, uint64_t ea, uint32_t ahead, uint32_t off)
+{
+    const uint32_t at = ((uint32_t)ea & ~4095u) | (((uint32_t)ea + ahead) & 4092u);
+    const uint32_t obj = __builtin_bswap32(*(volatile const uint32_t*)(base + at)) + off;
+    __builtin_prefetch((const void*)((uintptr_t)base + obj), 0, 3);
+    __builtin_prefetch((const void*)((uintptr_t)base + (uint32_t)(obj + 64u)), 0, 3);
+}
+
 /* Store-conditionals with the caller's own context (see ppu_stwcx32_ctx). The
  * lifted code always has `ctx` in scope. */
 struct ppu_context;

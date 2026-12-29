@@ -13,6 +13,31 @@ from pathlib import Path
 ELF_SHA1 = "1a828275d34064182eaa8aae0ec52c2c8e9ee939"      # BCUS98112, disc version 02.00
 CODE_END = 0xA21FE0                                         # after .text comes read-only data in the same segment
 
+# Loops over lists of pointers to objects that are seldom in the cache: fetch an object a few turns before its own.
+# Function, the line that reads the pointer, how many bytes further on in the list, offset in the object, times the line is there.
+LOOK_AHEAD = [
+    ("004BE7F8", "        r27 = vm_read32(r9 + 0x0);\n", "r9", 16, 0, 1),            # the renderer's scene objects, by view
+    ("004BE7F8", "        r26 = vm_read32(r9 + 0x0);\n", "r9", 4, 0, 2),             # the same objects, much work for each
+    ("00471E80", "        r3 = vm_read32(r9 + 0x4);\n", "r9 + 0x4", 24, 0x540, 1),   # a flag at +0x570 of each
+]
+
+
+def look_ahead(out):
+    left = set(LOOK_AHEAD)
+    for f in sorted(out.glob("ppu_recomp_[0-9]*.cpp")):
+        old = f.read_bytes().decode("latin-1"); nl = "\r\n" if "\r\n" in old else "\n"; text = old.replace("\r\n", "\n")
+        for entry in LOOK_AHEAD:
+            func, line, ea, ahead, off, times = entry
+            at = text.find(f"\nvoid func_{func}(ppu_context* ctx) {{\n")
+            if at < 0: continue
+            end = text.index("\n}\n", at); body = text[at:end]
+            if body.count(line) != times: break
+            body = body.replace(line, line + f"#ifdef PPU_INLINE_VM\n        ppu_prefetch_listed(vm_base, {ea}, {ahead}, {off});\n#endif\n")
+            text = text[:at] + body + text[end:]; left.discard(entry)
+        text = text.replace("\n", nl)
+        if text != old: f.write_bytes(text.encode("latin-1"))
+    if left: raise SystemExit("look_ahead: not found as expected: " + ", ".join(f"func_{e[0]} {e[1].strip()}" for e in sorted(left)))
+
 
 def main():
     here = Path(__file__).resolve().parent
@@ -32,7 +57,8 @@ def main():
     run = lambda *c: subprocess.run([sys.executable, *map(str, c)], check=True)
     run(a.sdk / "tools" / "ppu_loader.py", a.elf, "-o", tables)
     run(a.sdk / "tools" / "ppu_lifter.py", a.elf, "--functions", tables / "EBOOT.functions.json", "--hle-stubs", tables / "EBOOT.imports.json",
-        "--code-end", hex(CODE_END), "--chunks", a.chunks, "--output", a.out, "--nonvolatile-locals", *(x for h in hooks for x in ("--hook", "0x" + h)))
+        "--code-end", hex(CODE_END), "--chunks", a.chunks, "--output", a.out, "--nonvolatile-locals", "--resv-open-count", *(x for h in hooks for x in ("--hook", "0x" + h)))
+    look_ahead(a.out)
     # The registers a call leaves in locals depend on what is behind it: hooks.py asks for a new lift when the hooks change.
     (a.out / "hooks.txt").write_text("\n".join(hooks) + "\n"); (a.out / "locals.txt").write_text("registers in locals\n")
 
