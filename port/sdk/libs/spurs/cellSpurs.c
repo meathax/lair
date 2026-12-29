@@ -2440,6 +2440,19 @@ static int spurs_dispatch_idle(struct SpursInst* si)
     return dispatched;
 }
 
+/* How many SPUs have the workload or are on their way to it, and its ready count (-1: no such instance). An SPU
+ * leaves a workload only when its policy module has returned, which can be long after the last job was done. */
+int spurs_workload_users(uint32_t spurs_ea, uint32_t wid, uint32_t* ready)
+{
+    struct SpursInst* si = wid < SPURS_MAX_WID ? spurs_inst_find(spurs_ea) : NULL;
+    if (!si) return -1;
+    AcquireSRWLockExclusive(&si->lock);
+    const int users = si->active[wid] + si->pending[wid];
+    *ready = vm_read8(spurs_ea + wkl_ready_off(wid));
+    ReleaseSRWLockExclusive(&si->lock);
+    return users;
+}
+
 /* cellSpursModulePoll from the module running on SPU spu_num: the workload the
  * kernel would have there now. The module goes on when that is its own, and
  * finishes and exits otherwise (0x20: the system service, i.e. nothing asks). */

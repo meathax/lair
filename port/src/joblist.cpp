@@ -95,6 +95,50 @@ void func_00415C3C_lifted(ppu_context* ctx);
 void func_00415C3C(ppu_context* ctx) { one_at_a_time(ctx, func_00415C3C_lifted, "a new list"); }
 void func_004152B0(ppu_context* ctx) { one_at_a_time(ctx, func_004152B0_lifted, "the restart"); }
 
+/* The two lists of geometry jobs (renderer + 0x3114, 40 bytes each) take turns, a frame each. func_004C29EC starts a frame's
+ * list again and jobs are added to it at once, but func_004C2860 gives the SPUs their output buffers back, and raises the
+ * list's ready count, only when the frame is complete. An SPU still in the job manager from the list's last turn sees the
+ * new jobs at once: it ran them before the buffers were given back, and its next job waited for room that the RSX could
+ * free only after that same job (the freeze of stables). On the console the SPU has left within microseconds; here Windows
+ * can keep its thread waiting for milliseconds. So the list starts again only when no SPU has it any more. */
+extern "C" int spurs_workload_users(uint32_t spurs, uint32_t wid, uint32_t* ready);
+static int frame_list(uint32_t queue)                                  /* 0 or 1, -1 = another list */
+{
+    const uint32_t r = g_r32(0x10319D7C), d = queue - (r + 0x3114);
+    return r && (d == 0 || d == 40) ? (int)(d / 40) : -1;
+}
+#ifdef LAIR_DEV
+static std::atomic<uint32_t> s_kicks, s_early;
+static void early_jobs(uint32_t queue)                                 /* at the end of a frame, before its buffers are given back */
+{
+    const int i = frame_list(queue); if (i < 0) return;
+    const uint32_t list = g_r32(g_r32(0x10319D7C) + 0x3114 + (i ^ 1) * 40 + 4), count = list ? g_r32(list + 0x10) : 0;
+    ++s_kicks; if (!(count & 0xFFFF)) return;
+    const uint32_t n = ++s_early;
+    if (n <= 20 || n % 100 == 0) fprintf(stderr, "[jobs] frame %u: %u of %u geometry jobs were taken before the frame was complete (%u such frames)\n", s_kicks.load(), count & 0xFFFF, count >> 16, n);
+}
+#endif
+static void list_left(uint32_t queue)
+{
+#ifdef LAIR_DEV
+    static const bool off = [] { const char* e = getenv("LAIR_LIST_GATE"); return e && *e == '0'; }(); if (off) return;
+#endif
+    if (frame_list(queue) < 0) return;
+    const uint32_t spurs = g_r32(queue), wid = g_r32(queue + 0x10); uint32_t ready = 0; ULONGLONG since = 0;
+    LARGE_INTEGER a, b, f; QueryPerformanceCounter(&a); int users = 0;
+    for (uint32_t spins = 0; (users = spurs_workload_users(spurs, wid, &ready)) > 0 || (users == 0 && ready); spins++) {
+        const ULONGLONG now = GetTickCount64(); if (!since) since = now;
+        if (now - since > 1000) { fprintf(stderr, "[jobs] %d SPUs still have list %08X (ready count %u): going on\n", users, g_r32(queue + 4), ready); break; }
+        if (spins < 64) _mm_pause(); else if (spins < 256) SwitchToThread(); else Sleep(0);
+    }
+#ifdef LAIR_DEV
+    static std::atomic<uint32_t> n, waited; static std::atomic<uint64_t> us, worst;
+    QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f); const uint64_t t = (uint64_t)(b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart;
+    if (since) { ++waited; us += t; if (t > worst) worst = t; }
+    if (++n % 3000 == 0) fprintf(stderr, "[jobs] %u frame lists, %u waited for an SPU to leave: %llu us in all, worst %llu us\n", n.load(), waited.load(), (unsigned long long)us.load(), (unsigned long long)worst.load());
+#endif
+}
+
 /* func_00820304(queue): starts any job list again from empty. The header says how many entries were added (+0x10) and how
  * many were taken (+0x12). The game sets "taken" to 0 first and "added" after it; in between the list looks full with
  * nothing taken. An SPU that still has the entries of the list's start in its local store could take entry 0 then: the
@@ -104,6 +148,7 @@ void func_00820304_lifted(ppu_context* ctx);
 void func_00820304(ppu_context* ctx)
 {
     const uint32_t queue = (uint32_t)ctx->gpr[3], list = g_r32(queue + 4), size = g_r32(queue + 8);
+    list_left(queue);
     g_w32(queue + 0x24, 0);
     memset(vm_base + list + 0x20, 0, 0x60 + (size > 12 ? (size - 12) / 16 : 0) * 128);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -133,6 +178,9 @@ void func_0081F49C_lifted(ppu_context* ctx);
 void func_0081F49C(ppu_context* ctx)
 {
     const uint32_t queue = (uint32_t)ctx->gpr[3], list = g_r32(queue + 4); ULONGLONG since = 0; uint32_t spins = 0;
+#ifdef LAIR_DEV
+    early_jobs(queue);
+#endif
     for (;;) {
         const uint32_t want = g_r32(queue + 0x24) & 0xFFFF, count = g_r32(list + 0x10); uint32_t done = count & 0xFFFF; bool idle = done == count >> 16;
         std::atomic_thread_fence(std::memory_order_seq_cst);
