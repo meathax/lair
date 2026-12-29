@@ -1,4 +1,4 @@
-# Lair for PC
+# Lair Remaster
 
 > [Visit my Patreon](https://www.patreon.com/cw/Meathax) for updates on my projects! Your support keeps these ports coming!
 >
@@ -6,16 +6,20 @@
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-A native Windows version of *Lair* (PlayStation 3, Factor 5, 2007): the dragon-riding war game with modern flight controls, a camera that follows the flight, unlocked frame rates and resolutions up to 8K, drawn with Direct3D 12.
+An enhanced native PC port of *Lair*, the 2007 PlayStation 3 dragon-riding war game by Factor 5: modern flight controls, a camera that follows the flight, resolutions up to 8K, wide screens and unlocked frame rates, drawn with Direct3D 12.
 
 | | |
 |---|---|
-| ![A dragon over the Maelstrom](screenshots/flight.jpg) | ![Flight between drifting rocks](screenshots/rocks.jpg) |
-| ![Asylia](screenshots/valley.jpg) | ![A war beast at a watchtower in Asylia](screenshots/beacon.jpg) |
-| ![A giant flying beast above the coast](screenshots/manta.jpg) | ![PC Settings page in the game](screenshots/settings.jpg) |
+| ![The maelstrom](screenshots/maelstrom.jpg)<br>The maelstrom | ![A film scene before the ice level](screenshots/rider.jpg)<br>A film scene before the ice level |
+| ![Fire breath in the ground battle](screenshots/bridge-fire.jpg)<br>Fire breath in the ground battle | ![Soldiers fight around the dragon](screenshots/bridge-battle.jpg)<br>Soldiers fight around the dragon |
+| ![Searchlights over the dam at night](screenshots/searchlights.jpg)<br>Searchlights over the dam at night | ![Over the ice](screenshots/ice.jpg)<br>Over the ice |
+| ![Mantas over the rocky coast](screenshots/manta-battle.jpg)<br>Mantas over the rocky coast | ![Red cliffs under a storm](screenshots/red-rocks.jpg)<br>Red cliffs under a storm |
+| ![On foot in the courtyard](screenshots/courtyard.jpg)<br>On foot in the courtyard | ![The city from the air](screenshots/city.jpg)<br>The city from the air |
+| ![Golden light under the volcano](screenshots/golden-fields.jpg)<br>Golden light under the volcano | ![Through the canyon](screenshots/canyon.jpg)<br>Through the canyon |
+| ![The beacon tower](screenshots/lighthouse.jpg)<br>The beacon tower | ![The built-in PC settings](screenshots/settings.jpg)<br>The built-in PC settings |
 
 > [!IMPORTANT]
-> Bring your own copy of **Lair, USA disc BCUS98112**. No game data is included: no disc files, art, music or films. Setup copies what it needs from your disc image or folder.
+> Bring your own copy of **Lair, USA disc BCUS98112**. Setup takes what it needs from your disc image or folder, on your PC. No game data is included with this release - no disc files, art, music or films - so you must provide your own legally obtained copy.
 
 ## Key features
 
@@ -109,7 +113,7 @@ The game, its art and its audio belong to their rights holders; this source gran
 
 ## My other PC Recompilation projects
 
-- **Smash T.V. Enhanced PC Recompilation** — https://github.com/meathax/smashport
-- **Sin & Punishment: Star Successor PC Recompiled** — https://github.com/meathax/sinandpun
-- **In the Hunt Enhanced PC Recompilation** — https://github.com/meathax/inthehunt
-- **Gauntlet: Dark Legacy - Enhanced, Native PC Recompilation** — https://github.com/meathax/gauntletdarkleg
+- **Smash T.V. Remaster** — https://github.com/meathax/smashport
+- **Sin & Punishment Star Successor Remaster** — https://github.com/meathax/sinandpun
+- **In the Hunt Remaster** — https://github.com/meathax/inthehunt
+- **Gauntlet: Dark Legacy Remaster** — https://github.com/meathax/gauntletdarkleg
