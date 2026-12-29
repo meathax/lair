@@ -32,5 +32,5 @@ bool import_whole(const ImportDisc& disc, std::string* why);                    
 
 /* data\EBOOT.elf: the disc's program file is encrypted. Taken from beside the image if the player has opened it before,
  * or opened by RPCS3 (`helper`: rpcs3.exe or an EBOOT.elf the player chose; or found by itself). *ask: neither was found. */
-bool import_program(const std::filesystem::path& data, const ImportDisc& disc, const std::filesystem::path& helper, bool* ask, std::string* why);
+bool import_program(const std::filesystem::path& data, const ImportDisc& disc, const std::filesystem::path& helper, bool* ask, std::string* why, const std::atomic<bool>* cancel = nullptr);
 bool import_files(const std::filesystem::path& data, const ImportDisc& disc, ImportProgress* progress, std::string* why);

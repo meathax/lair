@@ -123,7 +123,14 @@ void lair_settings_save(void)
     for (int i = 0; i < B_PAD; i++) fprintf(f, "button_%s = %d\n", lair_button_names[i], lair_pad[i]);
     for (int i = 0; i < B_COUNT; i++) fprintf(f, "key_%s = %d\nkey2_%s = %d\n", lair_button_names[i], lair_key[i][0], lair_button_names[i], lair_key[i][1]);
     for (const auto& s : s_other) fprintf(f, "%s\n", s.c_str());
-    if (!fclose(f)) MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (fclose(f)) return;
+    const DWORD a = GetFileAttributesA(path.c_str()); if (a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_READONLY) SetFileAttributesA(path.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+    /* a virus scanner or a cloud folder may have the old file open for a moment */
+    for (int i = 0; !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING); i++) {
+        const DWORD e = GetLastError();
+        if (i == 10 || (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION)) { fprintf(stderr, "[settings] %s was not saved (error %lu)\n", path.c_str(), e); DeleteFileA(tmp.c_str()); return; }
+        Sleep(20);
+    }
 }
 
 /* ---- telling the renderer ------------------------------------------------------------ */

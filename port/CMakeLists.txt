@@ -134,6 +134,8 @@ set(THIRD "${CMAKE_CURRENT_SOURCE_DIR}/res/lair.rc" "${CMAKE_CURRENT_SOURCE_DIR}
 add_executable(Lair ${PORT_SOURCES} ${THIRD} ${SCAFFOLD} "${HLE_NID_TABLE}" $<TARGET_OBJECTS:lair_ppu> $<TARGET_OBJECTS:lair_spu>)
 target_include_directories(Lair PRIVATE ${LAIR_INCLUDES} "${IMGUI}")
 target_compile_options(Lair PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:/w;/bigobj;-march=${LAIR_X86_LEVEL};-fno-strict-aliasing;/clang:-fwrapv;${DBG}>)
+# (the one file that must run on every processor)
+set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/cpu_check.c" APPEND PROPERTY COMPILE_OPTIONS -march=x86-64)
 target_compile_definitions(Lair PRIVATE _CRT_SECURE_NO_WARNINGS $<$<BOOL:${LAIR_DEV}>:LAIR_DEV>)
 target_link_libraries(Lair PRIVATE ps3recomp_runtime dbghelp user32 gdi32 winmm d3d12 dxgi
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/SDL3.lib" delayimp)

@@ -280,20 +280,22 @@ static std::vector<fs::path> find_rpcs3(const fs::path& near_to)
     return out;
 }
 
-static bool with_rpcs3(const fs::path& exe, const fs::path& data, const std::vector<uint8_t>& boot, std::vector<uint8_t>* elf)
+static bool with_rpcs3(const fs::path& exe, const fs::path& data, const std::vector<uint8_t>& boot, std::vector<uint8_t>* elf, const std::atomic<bool>* cancel)
 {
-    std::error_code ec; const fs::path dir = data / L"tmp"; fs::remove_all(dir, ec); fs::create_directories(dir, ec);
-    { File f(dir / L"EBOOT.BIN", true); if (!f || !f.write(boot.data(), boot.size())) return false; }
+    /* a folder that this call has made: nothing else may be removed at the end */
+    std::error_code ec; const fs::path dir = data / (L"decrypt." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64())); if (!fs::create_directory(dir, ec)) return false;
+    bool put; { File f(dir / L"EBOOT.BIN", true); put = f && f.write(boot.data(), boot.size()); } if (!put) { fs::remove_all(dir, ec); return false; }
     std::wstring cmd = L"\"" + exe.wstring() + L"\" --decrypt \"" + (dir / L"EBOOT.BIN").wstring() + L"\""; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = {};
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     if (CreateProcessW(exe.c_str(), cmd.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, exe.parent_path().c_str(), &si, &pi)) {
-        if (WaitForSingleObject(pi.hProcess, 60000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        DWORD r = WAIT_TIMEOUT; for (const ULONGLONG t = GetTickCount64(); r == WAIT_TIMEOUT && GetTickCount64() - t < 60000 && !(cancel && *cancel);) r = WaitForSingleObject(pi.hProcess, 100);
+        if (r != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 5000); }
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
     const bool ok = slurp(dir / L"EBOOT.elf", elf) && right_elf(*elf); fs::remove_all(dir, ec); return ok;
 }
 
-bool import_program(const fs::path& data, const ImportDisc& d, const fs::path& helper, bool* ask, std::string* why)
+bool import_program(const fs::path& data, const ImportDisc& d, const fs::path& helper, bool* ask, std::string* why, const std::atomic<bool>* cancel)
 {
     *ask = false; std::error_code ec; std::vector<uint8_t> b, boot; fs::create_directories(data, ec);
     if (slurp(data / L"EBOOT.elf", &b) && right_elf(b)) return true;
@@ -304,7 +306,7 @@ bool import_program(const fs::path& data, const ImportDisc& d, const fs::path& h
     for (const fs::path& p : { base, base / L"PS3_GAME" / L"USRDIR", fs::path(me).parent_path() }) elfs.push_back(p / L"EBOOT.elf");
     for (const auto& p : elfs) if (slurp(p, &b) && right_elf(b)) return save_elf(data, b, why);
     if (tools.empty() && helper.empty()) tools = find_rpcs3(base);
-    for (const auto& t : tools) if (with_rpcs3(t, data, boot, &b)) return save_elf(data, b, why);
+    for (const auto& t : tools) { if (cancel && *cancel) break; if (with_rpcs3(t, data, boot, &b, cancel)) return save_elf(data, b, why); }
     *ask = true;
     *why = helper.empty() ? "" : tools.empty() ? "This is not the opened program file of this disc." : "RPCS3 could not open the program file. A newer version may.";
     return false;
@@ -383,6 +385,19 @@ static bool holds(const fs::path& folder, fs::path p)              /* is p the f
  * that was ended from outside: that folder goes. It goes last, so that a removal cut short is taken up again. Any other
  * folder of that name stays, and so does the one the player has chosen to import from: *left names what takes up space. */
 static const wchar_t FILLING[] = L"unfinished";
+static void remove_marked(const fs::path& p)
+{
+    const HANDLE h = CreateFileW((p / FILLING).c_str(), DELETE, 0, NULL, OPEN_EXISTING, 0, NULL); if (h == INVALID_HANDLE_VALUE) return;
+    std::error_code e; for (fs::directory_iterator i(p, e), end; !e && i != end; i.increment(e)) if (std::error_code not_now; i->path().filename() != FILLING) fs::remove_all(i->path(), not_now);
+    CloseHandle(h); fs::remove_all(p, e);
+}
+/* An installation holds nothing else at its top. A folder that does is the player's own, and is kept. */
+static bool only_ours(const fs::path& disc)
+{
+    std::error_code ec; fs::directory_iterator i(disc, ec), end;
+    for (; !ec && i != end; i.increment(ec)) { const std::wstring n = i->path().filename().wstring(); if (_wcsicmp(n.c_str(), L"PS3_GAME") && _wcsicmp(n.c_str(), L"PS3_DISC.SFB") && n != FILLING) return false; }
+    return !ec;
+}
 static void remove_leftovers(const fs::path& data, const ImportDisc& d, std::string* left)
 {
     std::error_code ec; std::vector<fs::path> found;
@@ -391,11 +406,7 @@ static void remove_leftovers(const fs::path& data, const ImportDisc& d, std::str
         if ((!_wcsnicmp(n.c_str(), L"disc.part", 9) || !_wcsnicmp(n.c_str(), L"disc.previous", 13)) && !holds(i->path(), d.source)) found.push_back(i->path());
     }
     for (const auto& p : found) {
-        const fs::path mark = p / FILLING; const HANDLE h = CreateFileW(mark.c_str(), DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        if (h != INVALID_HANDLE_VALUE) {
-            std::error_code e; for (fs::directory_iterator i(p, e), end; !e && i != end; i.increment(e)) if (std::error_code not_now; i->path().filename() != FILLING) fs::remove_all(i->path(), not_now);
-            CloseHandle(h); fs::remove_all(p, e);
-        }
+        remove_marked(p);
         if (fs::exists(p, ec)) *left += (left->empty() ? "data\\" : ", data\\") + p.filename().string();
     }
 }
@@ -404,6 +415,7 @@ bool import_files(const fs::path& data, const ImportDisc& d, ImportProgress* p, 
 {
     std::error_code ec; const fs::path disc = data / L"disc"; p->total = d.total; p->done = 0;
     if (d.files.empty()) { *why = "There are no game files to install."; return false; }
+    if (d.image && holds(disc, d.source)) { *why = "Your disc image is in the folder that the game is installed to (" + disc.string() + "). Move it somewhere else and choose it again."; return false; }
     std::string left; remove_leftovers(data, d, &left);
     /* An existing staging directory can be the user's source. Only clean up
      * a directory that this invocation actually created. */
@@ -446,7 +458,10 @@ bool import_files(const fs::path& data, const ImportDisc& d, ImportProgress* p, 
         else if (!move_folder(part, disc, &p->cancel)) {
             if (replacing) move_folder(previous, disc, nullptr);
             ok = false;
-        } else if (replacing) fs::remove_all(previous, ec);
+        } else if (replacing && only_ours(previous)) {
+            { File mark(previous / FILLING, true); }           /* cut short, the removal goes on at the next import */
+            remove_marked(previous);
+        }
         if (!ok) *why = p->cancel ? "" : "Could not finish the game's folder. Close other programs that use it and try again.";
     }
     if (!ok) fs::remove_all(part, ec);

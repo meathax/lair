@@ -121,9 +121,8 @@ static void title_defaults(void)
      * jobs. Keep the writer lock, but skip scanning every SPU when none
      * can still hold the line. */
     lair_default_env("PS3RECOMP_SPU_LIVE_HOLDERS", "1");
-    /* The same for the PPU side: a write to such a line, or a store-conditional, looks at one count instead of at every
-     * thread's reservation, most of the time with the writer lock held. Needs code lifted with --resv-open-count. */
-    lair_default_env("PS3RECOMP_PPU_RESV_OPEN_COUNT", "1");
+    /* The same for the PPU side (PS3RECOMP_PPU_RESV_OPEN_COUNT=1) is off. stables freezes with it on or off, so it is not
+     * the only cause, but with it on one run also ended in a list that had become a ring, not seen with it off. */
     /* It maps its own memory for the RSX, one page at a time, when asking for a page's offset fails. */
     lair_default_env("GCM_A2O_AUTOMAP", "0");
     /* Its memory copies (streamed textures, the exposure image) are NV0039 on subchannel 1. */
@@ -235,7 +234,9 @@ int main(int argc, char** argv)
 
     const Options opt = options(argc, argv); std::string elf = opt.elf;
     if (!opt.bad.empty()) return fail(("Unknown option: " + opt.bad).c_str(), EXIT_LAIR_USAGE);
-    if (opt.prepare && !only_one(opt.data, false)) { puts("Lair is already running, or its setup is. Close it and try again."); return EXIT_LAIR_IMPORT; }
+    /* The program for players has no console of its own: typed at a prompt, the setup writes to that one. */
+    if (opt.prepare && !lair_hosted() && _get_osfhandle(_fileno(stdout)) < 0 && AttachConsole(ATTACH_PARENT_PROCESS)) { if (_wfreopen(L"CONOUT$", L"w", stdout)) setvbuf(stdout, NULL, _IONBF, 0); }
+    if (opt.prepare && !only_one(opt.data, false)) { puts("Lair is already running, or its setup is. Close it and try again."); return EXIT_LAIR_RUNNING; }
     if (opt.prepare) return lair_prepare(opt.data, opt.game, opt.program);
     if (elf.empty()) {
         /* Windows N comes without it, and the films are decoded with it. */
