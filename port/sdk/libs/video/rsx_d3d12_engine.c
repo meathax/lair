@@ -2352,6 +2352,13 @@ static void pso_native_request(EngPsoSlot* s)
     ReleaseSRWLockExclusive(&s_pso_recent_lock);
 }
 
+/* The background threads run at the lowest priority, but not inside the
+ * driver: a build can hold a lock there that the others need, and on a busy
+ * PC a lowest-priority thread may get no processor time to let it go. A scene
+ * then lacks its new states: once the sky of asylia_4city, for 37 seconds. */
+static void pso_driver_enter(void) { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL); }
+static void pso_driver_leave(void) { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); }
+
 static void pso_native_save(u32* saved)
 {
     AcquireSRWLockShared(&s_pso_recent_lock);
@@ -2360,7 +2367,10 @@ static void pso_native_save(u32* saved)
     while (*saved < n && !s_pso_quit) {
         EngPsoSlot* s = s_native_queue[(*saved)++];
         ID3DBlob* b = NULL;
-        if (FAILED(CALL(s->pso, GetCachedBlob, &b)) || !b) continue;
+        pso_driver_enter();
+        const HRESULT got = CALL(s->pso, GetCachedBlob, &b);
+        pso_driver_leave();
+        if (FAILED(got) || !b) continue;
         const SIZE_T size = CALL0(b, GetBufferSize);
         if (size && size <= PSO_NATIVE_MAX) {
             const void* data = CALL0(b, GetBufferPointer);
@@ -2698,7 +2708,10 @@ static void pso_build(const EngPsoRec* rec, int cached_only)
         if (have) { InterlockedIncrement(&s_pso_had); continue; }
         ID3D12PipelineState* pso = NULL;
         int hit;
-        if (FAILED(pso_driver_create(&pd, &r, &pso, &hit, cached_only, NULL))) continue;
+        pso_driver_enter();
+        const HRESULT made = pso_driver_create(&pd, &r, &pso, &hit, cached_only, NULL);
+        pso_driver_leave();
+        if (FAILED(made)) continue;
         AcquireSRWLockExclusive(&s_pso_lock);
         int added;
         s = pso_put(&r, &added);
