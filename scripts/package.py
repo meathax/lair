@@ -3,7 +3,7 @@ Only what is named here goes in: never the game's data, a player's saves or sett
 import argparse, json, os, re, sys, zipfile
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); P = lambda *a: os.path.join(R, *a)
 a = argparse.ArgumentParser(); a.add_argument('version'); a.add_argument('--exe', default=P('build', 'release')); a.add_argument('--out', default=P('build')); a = a.parse_args(); v = a.version.lstrip('v')
-if not re.fullmatch(r'\d+\.\d+\.\d+', v): sys.exit('VERSION is like 1.0.0')
+if not re.fullmatch(r'\d+\.\d+\.\d+(?:-beta)?', v): sys.exit('VERSION is like 1.0.0 or 0.8.0-beta')
 cache = os.path.join(a.exe, 'CMakeCache.txt')
 if not os.path.exists(cache) or not re.search(r'^LAIR_DEV:BOOL=OFF\s*$', open(cache, encoding='utf-8').read(), re.M): sys.exit(a.exe + ' is not the form for players: scripts/build.ps1 -Release')
 newest = max((os.path.getmtime(os.path.join(d, n)), os.path.join(d, n)) for b in ('port/src', 'port/res', 'port/third_party', 'port/sdk', 'work/lift') for d, _, ns in os.walk(P(b)) for n in ns if n.endswith(('.c', '.cpp', '.h', '.inc', '.rc', '.manifest', '.ico', '.jpg')) and 'tests' not in d)
