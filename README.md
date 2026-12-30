@@ -4,8 +4,6 @@
 >
 > [Join the Sloppy Goblins](https://discord.gg/aeMXqasU5) discord for updates and news!
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
-
 An enhanced native PC port of *Lair*, the 2007 PlayStation 3 dragon-riding war game by Factor 5: modern flight controls, a camera that follows the flight, resolutions up to 8K, wide screens and unlocked frame rates, drawn with Direct3D 12.
 
 | | |
