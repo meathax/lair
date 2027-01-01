@@ -2470,9 +2470,11 @@ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
 {
     const u32 minf = (filter >> 16) & 7u;
     const u32 magf = (filter >> 24) & 7u;
-    out->min_linear  = (u8)(minf == 2 || minf == 4 || minf == 6);
-    out->mag_linear  = (u8)(magf == 2);
-    out->mip_present = (u8)(minf >= 3);
+    /* RSX filter values: 1=NEAREST, 2=LINEAR, 3..6=mipmapped combinations,
+     * 7=CONVOLUTION_MIN (linear, no mipmaps); mag 4=CONVOLUTION_MAG (linear). */
+    out->min_linear  = (u8)(minf == 2 || minf == 4 || minf == 6 || minf == 7);
+    out->mag_linear  = (u8)(magf == 2 || magf == 4);
+    out->mip_present = (u8)(minf >= 3 && minf <= 6);
     out->mip_linear  = (u8)(minf == 5 || minf == 6);
     out->wrap_s = (u8)(wrap & 0xFu);
     out->wrap_t = (u8)((wrap >> 8) & 0xFu);
@@ -4484,8 +4486,8 @@ typedef struct {
     u32 n_spans;
     EngVCSpan span[RSX_DSP_NUM_VERTEX_ATTR];
 } EngVCFill;
-#define ENG_VC_SLOTS  8192u                 /* power of two                 */
-#define ENG_VC_BUDGET ((size_t)384 << 20)
+#define ENG_VC_SLOTS  32768u                /* power of two                 */
+#define ENG_VC_BUDGET ((size_t)512 << 20)
 #define ENG_VC_GPU_MIN ((size_t)64 << 10)    /* entries this big get a buffer */
 static EngVCEntry* s_vc;
 static void* s_vc_mem;                      /* what it was allocated as      */
@@ -4703,11 +4705,18 @@ static u64 eng_vc_arm(const EngVCEntry* e, int* trusted)
  * the per-submit arena as any miss does, with a real store every 64th time in case the data settles.
  * Port knob vc_volatile=0: store every miss, as before (the port's notes, 2026-11-17). */
 volatile int g_rsx_vc_skip_volatile = 1;
+static int eng_vc_second_on(void)
+{
+    static int second = -1;
+    if (second < 0) { const char* e = getenv("RSX_VCACHE_SECOND"); second = !(e && e[0] == '0'); }
+    return second;
+}
+static void eng_vc_free(EngVCEntry* e);
 static EngVCEntry* eng_vc_lookup(u64 key)
 {
     EngVCEntry* e = eng_vc_slot(key);
     if (!e || e->key != key) return NULL;
-    if (e->tomb) { s_vcstat.stale++; return NULL; }
+    if (e->tomb) { e->last_frame = g.frames; s_vcstat.stale++; return NULL; }
     int trusted = 0;
     const u64 st = eng_vc_arm(e, &trusted);
     if (trusted && e->watched && st == e->watch_stamp) {
@@ -4733,6 +4742,14 @@ static EngVCEntry* eng_vc_lookup(u64 key)
         h != e->content) {
         s_vcstat.stale++;
         e->watched = 0;
+        e->last_frame = g.frames;
+        e->stale_run++;
+        if (g_rsx_vc_skip_volatile && e->stale_run >= 2u) {
+            const u64 k = e->key;
+            const u32 run = e->stale_run;
+            eng_vc_free(e);
+            e->key = k; e->tomb = 1; e->stale_run = run; e->last_frame = g.frames;
+        }
         return NULL;
     }
     e->watch_stamp = st;
@@ -4805,28 +4822,46 @@ static void eng_vc_free(EngVCEntry* e)
 }
 
 /* Over budget, or the table filling up: keep what the last two frames drew,
- * re-inserted so the probe chains stay intact, and drop the rest -- or
- * everything, when even the recent draws would leave it nearly full again. */
+ * re-inserted so the probe chains stay intact, and drop stale entries first.
+ * Drop volatile tombs before trimming live cached meshes, and trim live
+ * meshes only to the budget instead of wiping the whole working set. */
 static void eng_vc_evict(void)
 {
     const double t0 = eng_now_ms();
     const u32 before = s_vc_count;
-    size_t recent = 0;
-    u32 n_recent = 0;
-    for (u32 i = 0; i < ENG_VC_SLOTS; i++)
-        if (s_vc[i].key && s_vc[i].last_frame + 1u >= g.frames) { recent += s_vc[i].bytes; n_recent++; }
-    const int keep_none = recent > ENG_VC_BUDGET / 2u || n_recent > ENG_VC_SLOTS / 2u;
+    size_t live_bytes = 0;
+    u32 n_live = 0, n_tomb = 0;
+    for (u32 i = 0; i < ENG_VC_SLOTS; i++) {
+        const EngVCEntry* e = &s_vc[i];
+        if (!e->key || e->last_frame + 1u < g.frames) continue;
+        if (e->tomb) n_tomb++;
+        else { live_bytes += e->bytes; n_live++; }
+    }
+    const int drop_tombs = (n_live + n_tomb) > ENG_VC_SLOTS * 5u / 8u;
+    const int trim_live = live_bytes > ENG_VC_BUDGET * 3u / 4u || n_live > ENG_VC_SLOTS * 5u / 8u;
+    const size_t keep_budget = ENG_VC_BUDGET * 5u / 8u;
+    const u32 keep_slots = ENG_VC_SLOTS / 2u;
     EngVCEntry* old = s_vc;
     void* old_mem = s_vc_mem;
     if (!eng_vc_table()) return;
     s_vc_count = 0;
+    size_t kept_bytes = 0;
     for (u32 i = 0; i < ENG_VC_SLOTS; i++) {
         EngVCEntry* e = &old[i];
         if (!e->key) continue;
-        if (keep_none || e->last_frame + 1u < g.frames) { eng_vc_free(e); continue; }
+        if (e->last_frame + 1u < g.frames) { eng_vc_free(e); continue; }
+        if (e->tomb) {
+            if (drop_tombs || s_vc_count >= ENG_VC_SLOTS * 5u / 8u) { eng_vc_free(e); continue; }
+        } else if (trim_live) {
+            if (e->last_frame < g.frames || kept_bytes + e->bytes > keep_budget || s_vc_count >= keep_slots) {
+                eng_vc_free(e);
+                continue;
+            }
+        }
         EngVCEntry* d = eng_vc_slot(e->key);
         if (!d) { eng_vc_free(e); continue; }
         *d = *e;
+        kept_bytes += e->bytes;
         s_vc_count++;
     }
     free(old_mem);
@@ -4850,8 +4885,11 @@ static void eng_vc_store(u64 key, const EngVCFill* f, const u8* verts,
         eng_vc_evict();
     EngVCEntry* e = eng_vc_slot(key);
     if (!e) return;
-    /* The same key here: its lookup missed, so it went stale (or is a tomb). */
-    const u32 run = e->key == key ? e->stale_run + 1u : 0u;
+    /* The same key here: its lookup missed, so it went stale (or is a tomb).
+     * When the two-hit filter is on, reaching store on a tomb means the same
+     * bytes were seen twice identically, so let it settle into a live entry. */
+    const int settled = e->key == key && e->tomb && eng_vc_second_on();
+    const u32 run = (e->key == key && !settled) ? e->stale_run + 1u : 0u;
     if (e->key) { eng_vc_free(e); s_vc_count--; }
     if (g_rsx_vc_skip_volatile && run >= 2u && (run & 63u) != 0u) {
         e->key = key; e->tomb = 1; e->stale_run = run; e->last_frame = g.frames;
@@ -4929,30 +4967,19 @@ static void eng_vc_store(u64 key, const EngVCFill* f, const u8* verts,
 
 /* Whether a conversion that missed the cache is worth keeping. Most misses of
  * a frame are vertices a title writes anew for every frame (particles, the
- * interface, a ring buffer's next addresses): kept, they cost an allocation
- * and a copy each and never hit -- in captures of Drakengard 3, 95 to 99% of
- * the entries thrown out had not been used once. So a small one is kept only
- * when the same bytes come by a second time, which the content hash the miss
- * has already taken tells; a mesh that stays is converted twice instead of
- * once. A large one (what would get a buffer of its own) is kept at once: those
- * are mostly meshes, and converting one twice is dear. So is everything past
- * ENG_VC_PUT_OFF in one frame, several times what misses in an ordinary one:
- * a new scene's meshes, which the next frame would all convert again.
+ * interface, dynamic ring buffers): kept, they cost an allocation, a copy, or
+ * a GPU buffer wrap each and never hit, and in busy battles (>1000 ring draws
+ * per frame) they overflow the table and evict real static meshes. Keep an
+ * entry only once its exact content hash has been seen a second time.
  * RSX_VCACHE_SECOND=0 keeps everything the first time. */
-#define ENG_VC_SEEN    16384u               /* power of two */
-#define ENG_VC_PUT_OFF 512u
+#define ENG_VC_SEEN    65536u               /* power of two */
 static u64 s_vc_seen[ENG_VC_SEEN];
 static int eng_vc_keep(u64 content, size_t bytes)
 {
-    static int second = -1;
-    if (second < 0) { const char* e = getenv("RSX_VCACHE_SECOND"); second = !(e && e[0] == '0'); }
-    if (!second || bytes >= eng_vc_gpu_min()) return 1;
+    (void)bytes;
+    if (!eng_vc_second_on()) return 1;
     u64* s = &s_vc_seen[(u32)(content ^ (content >> 32)) & (ENG_VC_SEEN - 1u)];
     if (*s == content) return 1;
-    static u32 frame, n;
-    if (frame != g.frames) { frame = g.frames; n = 0; }
-    if (n >= ENG_VC_PUT_OFF) return 1;
-    n++;
     *s = content;
     return 0;
 }
@@ -5627,6 +5654,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                               const u32 view = g.be->surface_view
                                   ? g.be->surface_view(g.be->user, pk, t.remap & 0xFFFFu, t.format) : 0;
                               textures[u] = view ? view : pk;
+                              /* Byte-packed D24S8 cannot be linearly interpolated across byte carries. */
+                              samplers[u].min_linear = 0;
+                              samplers[u].mag_linear = 0;
+                              samplers[u].mip_present = 0;
                           }
                       } }
                     if (!dup && nseen < 16) { seen[nseen][0] = t.offset; seen[nseen][1] = t.format; nseen++;

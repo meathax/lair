@@ -142,8 +142,11 @@ static double correct(uint32_t queue, double dt)
     owed -= step; if (owed > .1) owed = .1; if (owed < -.1) owed = -.1;
     /* What is let go above must not add up: it comes back too slowly to be seen. */
     behind += real - step; if (behind > .5) behind = .5; if (behind < -.5) behind = -.5;
-    const double back = fmax(-.02 * pace, fmin(behind * .02, .02 * pace)); behind -= back;
-    return step + back;
+    const double back = fmax(-.02 * pace, fmin(behind * .02, .02 * pace));
+    double out = step + back;
+    if (out < 0.0) out = 0.0;
+    behind -= (out - step);
+    return out;
 }
 
 /* ---- input delay ---------------------------------------------------------------------------------------------------

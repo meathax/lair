@@ -286,6 +286,7 @@ int main(int argc, char** argv)
     g_ps3_guest_caller = guest_caller;
     lair_host_input_start();
     lair_ui_start();
+    lair_picture_init();
     lair_clock_start();
     g_ppu_main_stack_addr = STACK_TOP - STACK_SIZE;
     g_ppu_main_stack_size = STACK_SIZE;

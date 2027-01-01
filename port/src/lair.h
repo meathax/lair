@@ -77,6 +77,7 @@ void lair_symbols(void);              /* loads the function names (dbghelp) once
 void lair_debug_start(void);          /* debug.cpp: developer tools */
 void lair_joblist_install(void);     /* joblist.cpp: no endless wait for a lost job */
 void lair_args_install(void);         /* game_args.cpp: the game's own start arguments */
+void lair_picture_init(void);         /* picture.cpp: water shader polish */
 void lair_clock_start(void);          /* frame_clock.cpp: window, vblank and the RSX command reader */
 void lair_input_hle(void);            /* input.cpp: rumble; the pad and the actions are hooks (tools/hooks.py) */
 bool lair_in_play(void);              /* a control context was evaluated within the last quarter second */

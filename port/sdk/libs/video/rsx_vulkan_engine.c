@@ -1893,11 +1893,13 @@ static int eng_aniso(void)
     return a < 1 ? 1 : a > 16 ? 16 : a;
 }
 
-/* A guest texture with a mip chain (not a target, view or snapshot). */
+/* A guest texture or mipmapped target chain (via OBJ_VIEW/OBJ_SNAPSHOT)
+ * with multiple mip levels (single-mip shadow/post targets keep mips == 1). */
 static int eng_aniso_tex(u32 handle)
 {
     const EngObj* o = eng_obj(handle);
-    return o && o->kind == OBJ_TEXTURE && o->mips > 1;
+    if (o && o->kind == OBJ_VIEW && o->alias) o = eng_obj(o->alias);
+    return o && (o->kind == OBJ_TEXTURE || o->kind == OBJ_SNAPSHOT) && o->mips > 1;
 }
 static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
 {
@@ -2024,9 +2026,9 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     if (!handle) return 0;
     EngObj* v = &s_obj[handle - 1];
     o = eng_obj(surface);
-    v->alias = surface; v->fmt = o->fmt; v->w = o->w; v->h = o->h; v->gw = o->gw; v->gh = o->gh; v->mips = 1; v->faces = 1;
+    v->alias = surface; v->fmt = o->fmt; v->w = o->w; v->h = o->h; v->gw = o->gw; v->gh = o->gh; v->mips = o->mips; v->faces = 1;
     v->sample_alpha=eng_mapping(remap,rsx_format).a;
-    v->view = make_view(o->img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, eng_mapping(remap, rsx_format));
+    v->view = make_view(o->img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, o->mips, 1, eng_mapping(remap, rsx_format));
     s_view[s_view_count].surface = surface; s_view[s_view_count].remap = remap;
     s_view[s_view_count].format = rsx_format; s_view[s_view_count].view = handle;
     s_view_count++;

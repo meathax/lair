@@ -118,6 +118,7 @@ typedef struct {
     u32 w, h, mips, faces;      /* host pixels                           */
     u32 gw, gh;                 /* guest pixels; w,h = gw,gh * the scale  */
     int shadow;                 /* made for a depth-only pass: the shadow scale */
+    int chain_ext;              /* eng_surface_chain extended mips down to 1x1 */
     D3D12_RESOURCE_STATES state;
     int has_rtv, has_dsv;       /* RTV/DSV written at slot handle-1      */
     int retired;
@@ -313,7 +314,8 @@ typedef struct { u64 key; } EngSampler;   /* the descriptor lives at CPU sampler
 
 typedef enum {
     ENG_REC_DRAW, ENG_REC_CLEAR_COLOR, ENG_REC_CLEAR_DS, ENG_REC_DEPTH_RESOLVE,
-    ENG_REC_COLOR_COPY, ENG_REC_CLEAR_DS_RECT, ENG_REC_UPLOAD, ENG_REC_LEVEL_COPY
+    ENG_REC_COLOR_COPY, ENG_REC_CLEAR_DS_RECT, ENG_REC_UPLOAD, ENG_REC_LEVEL_COPY,
+    ENG_REC_MIP_TAIL
 } EngRecKind;
 
 typedef struct {
@@ -443,7 +445,7 @@ static ID3D12RootSignature* s_rootsig;
 static ID3D12RootSignature* s_helper_rootsig;
 static ID3D12PipelineState* s_blit_pso, *s_depth_pso, *s_depth_pack_pso;
 static ID3D12PipelineState* s_depth_ms_pso, *s_depth_pack_ms_pso;   /* MSAA depth reads */
-static ID3DBlob* s_helper_vs_blob; static ID3DBlob* s_helper_blit_blob; /* kept: MSAA refresh pipelines */
+static ID3DBlob* s_helper_vs_blob; static ID3DBlob* s_helper_blit_blob; static ID3DBlob* s_helper_mip_blob; /* kept: MSAA refresh & mip-tail pipelines */
 static ID3D12PipelineState* s_zcopy_ms_pso;   /* MSAA depth twin -> its single-sampled target */
 static ID3D12PipelineState* s_present_pso, *s_fxaa_pso;   /* rsx_present_passes.h */
 static ID3D12PipelineState* s_sharpen_pso;
@@ -1951,7 +1953,9 @@ static const char kHelperHLSL[] =
     "}\n"
     "Texture2D<float4> src : register(t0);\n"
     "SamplerState smp : register(s0);\n"
+    "SamplerState smp_lin : register(s1);\n"
     "float4 ps_blit(VSOut i) : SV_Target { return src.Sample(smp, i.uv); }\n"
+    "float4 ps_blit_lin(VSOut i) : SV_Target { return src.Sample(smp_lin, i.uv); }\n"
     /* Depth copies are texel for texel from the top-left corner: a copy
      * smaller than its depth target is the region the title's texture covers. */
     "Texture2D<float> dsrc : register(t0);\n"
@@ -2241,13 +2245,13 @@ static void pso_append(const EngPsoRec* r)
 }
 
 /* GetCachedBlob data belongs to one machine and driver. Keep it separate
- * from the portable list and DXBC. Eight ways per set bound disk use to
- * 2,048 files of up to 256 KiB each, plus headers. Probe the original
- * direct-mapped slot first, so existing caches remain usable.
+ * from the portable list and DXBC. Eight ways per set across 16,384 slots
+ * prevent cross-level evictions on large campaigns (~5k+ PSOs in Lair).
  * The shader IDs are part of the descriptor, and the root signature is
  * part of the device identity. Only the non-identity flags (w[0]) differ
  * between a record and its stored key. */
 #define PSO_NATIVE_MAX (256u * 1024u)
+#define PSO_NATIVE_SLOTS 16384u
 #define PSO_NATIVE_WAYS 8u
 typedef struct {
     u64 version, device, digest;
@@ -2261,8 +2265,8 @@ static volatile LONG s_native_hits, s_native_rejected;
 
 static void pso_native_path(char* path, u64 hash, u32 way)
 {
-    const u32 first = (u32)(hash ^ (hash >> 32)) & 2047u;
-    snprintf(path, 1100, "%s/d3d12_native/%03x.bin", s_pso_dir, first ^ (way * (2048u / PSO_NATIVE_WAYS)));
+    const u32 first = (u32)(hash ^ (hash >> 32)) & (PSO_NATIVE_SLOTS - 1u);
+    snprintf(path, 1100, "%s/d3d12_native/%04x.bin", s_pso_dir, first ^ (way * (PSO_NATIVE_SLOTS / PSO_NATIVE_WAYS)));
 }
 
 /* Only the manager writes these files, always filling the first hole.
@@ -3480,6 +3484,7 @@ static int eng_init_device(u32 width, u32 height)
           }
           RELEASE(pdm); RELEASE(ppm); RELEASE(pz); }
         s_helper_vs_blob = vs; s_helper_blit_blob = pb;   /* kept */
+        s_helper_mip_blob = eng_compile(kHelperHLSL, sizeof kHelperHLSL - 1, "ps_blit_lin", "ps_5_0", "helper mip");
         RELEASE(pd); RELEASE(pp);
         if (!s_blit_pso) return -1;
     }
@@ -3724,7 +3729,7 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
         link = &v->view_link;
     }
     if (s_view_count >= ENG_MAX_VIEWS) return 0;
-    const u32 handle = eng_obj_add(NULL, OBJ_VIEW, o->fmt, o->w, o->h, 1, 1, o->state);
+    const u32 handle = eng_obj_add(NULL, OBJ_VIEW, o->fmt, o->w, o->h, o->mips, 1, o->state);
     if (!handle) return 0;
     EngObj* v = &s_obj[handle - 1];
     v->alias = surface;
@@ -3839,6 +3844,45 @@ static u32 eng_color_snapshot(void* user, u32 surface)
     return dst;
 }
 
+/* Linear 2x2 downsample PSOs and CPU descriptor heaps for extending partial
+ * render-target mip chains (eng_surface_chain) down to 1x1 so far-distance
+ * water normal maps do not alias past the guest's truncated mip count. */
+static ID3D12PipelineState* s_mip_pso[256];
+static ID3D12DescriptorHeap* s_mip_srv;
+static ID3D12DescriptorHeap* s_mip_rtv;
+static u32 s_mip_rtv_cur;
+static void eng_mip_clear(void)
+{
+    for (size_t i = 0; i < sizeof s_mip_pso / sizeof *s_mip_pso; i++) RELEASE(s_mip_pso[i]);
+}
+static int eng_mip_tail_fmt(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R8G8B8A8_UNORM ||
+           f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_R16G16_FLOAT ||
+           f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_R16_FLOAT;
+}
+static ID3D12PipelineState* eng_mip_blit_pso(DXGI_FORMAT f)
+{
+    if ((u32)f >= sizeof s_mip_pso / sizeof *s_mip_pso || !eng_mip_tail_fmt(f)) return NULL;
+    if (s_mip_pso[f]) return s_mip_pso[f];
+    if (!s_helper_vs_blob || !s_helper_mip_blob) return NULL;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+    pd.pRootSignature = s_helper_rootsig;
+    pd.VS.pShaderBytecode = CALL0(s_helper_vs_blob, GetBufferPointer); pd.VS.BytecodeLength = CALL0(s_helper_vs_blob, GetBufferSize);
+    pd.PS.pShaderBytecode = CALL0(s_helper_mip_blob, GetBufferPointer); pd.PS.BytecodeLength = CALL0(s_helper_mip_blob, GetBufferSize);
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1; pd.RTVFormats[0] = f;
+    pd.SampleDesc.Count = 1;
+    ID3D12PipelineState* pso = NULL;
+    if (FAILED(CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)&pso))) pso = NULL;
+    s_mip_pso[f] = pso;
+    return pso;
+}
+
 /* Level i of the texture the target `surfaces[i]`, as they stand at this point
  * of the stream (rsx_draw_engine.h, surface_chain). */
 static u32 eng_surface_chain(void* user, const u32* surfaces, u32 n, u32 dirty, u32 chain)
@@ -3856,17 +3900,26 @@ static u32 eng_surface_chain(void* user, const u32* surfaces, u32 n, u32 dirty, 
         k++;
     }
     if (k < 2) return 0;
-    if (s_rec_count + k > ENG_MAX_RECORDS) { s_dropped++; return 0; }
+    u32 full_mips = k;
+    if ((t->w >= 32u || t->h >= 32u) && eng_mip_blit_pso(t->fmt)) {
+        while (full_mips < 13u && ((t->w >> (full_mips - 1u)) > 1u || (t->h >> (full_mips - 1u)) > 1u))
+            full_mips++;
+    }
+    const int ext = full_mips > k;
+    if (s_rec_count + k + (ext ? 1u : 0u) > ENG_MAX_RECORDS) { s_dropped++; return 0; }
     const EngObj* c = chain ? eng_obj(chain) : NULL;
-    if (!c || !c->res || c->w != t->w || c->h != t->h || c->fmt != t->fmt || c->mips != k) {
-        ID3D12Resource* r = make_texture(t->fmt, t->w, t->h, k, 1, D3D12_RESOURCE_FLAG_NONE,
+    if (!c || !c->res || c->w != t->w || c->h != t->h || c->fmt != t->fmt || c->mips != full_mips) {
+        ID3D12Resource* r = make_texture(t->fmt, t->w, t->h, full_mips, 1,
+                                         ext ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE,
                                          D3D12_RESOURCE_STATE_COPY_DEST, NULL);
-        chain = eng_obj_add(r, OBJ_SNAPSHOT, t->fmt, t->w, t->h, k, 1, D3D12_RESOURCE_STATE_COPY_DEST);
+        chain = eng_obj_add(r, OBJ_SNAPSHOT, t->fmt, t->w, t->h, full_mips, 1, D3D12_RESOURCE_STATE_COPY_DEST);
         if (!chain) return 0;
         s_obj[chain - 1].gw = t->gw; s_obj[chain - 1].gh = t->gh;
-        eng_write_srv(chain, r, t->fmt, k, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        s_obj[chain - 1].chain_ext = ext;
+        eng_write_srv(chain, r, t->fmt, full_mips, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         dirty = ~0u;
     }
+    int copied = 0;
     for (u32 i = 0; i < k; i++) {
         if (!((dirty >> i) & 1u)) continue;
         EngRecord* r = eng_rec_new();
@@ -3875,6 +3928,14 @@ static u32 eng_surface_chain(void* user, const u32* surfaces, u32 n, u32 dirty, 
         r->depth = surfaces[i];
         r->resolve_dst = chain;
         r->up_sub = i;
+        copied = 1;
+    }
+    if (ext && copied) {
+        EngRecord* r = eng_rec_new();
+        memset(r, 0, sizeof *r);
+        r->kind = ENG_REC_MIP_TAIL;
+        r->resolve_dst = chain;
+        r->up_sub = k;
     }
     return chain;
 }
@@ -4392,11 +4453,13 @@ static int eng_aniso(void)
 }
 int g_eng_aniso_on = 1;   /* the host A/B (DOD3_AB=aniso) flips it */
 
-/* A guest texture with a mip chain (not a target, view or snapshot). */
+/* A guest texture or mipmapped target chain (via OBJ_VIEW/OBJ_SNAPSHOT)
+ * with multiple mip levels (single-mip shadow/post targets keep mips == 1). */
 static int eng_aniso_tex(u32 handle)
 {
     const EngObj* o = eng_obj(handle);
-    return o && o->kind == OBJ_TEXTURE && o->mips > 1;
+    if (o && o->kind == OBJ_VIEW && o->alias) o = eng_obj(o->alias);
+    return o && (o->kind == OBJ_TEXTURE || o->kind == OBJ_SNAPSHOT) && o->mips > 1;
 }
 static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso)
 {
@@ -4605,7 +4668,12 @@ static void eng_bind_textures(void* user, const u32* textures, const rsx_be_samp
     for (unsigned long u; mask; mask &= mask - 1u) {
         _BitScanForward(&u, mask);
         s_pending.tex[u]  = textures[u];
-        s_pending.samp[u] = eng_bound_sampler(u, &samplers[u], eng_aniso_tex(textures[u]));
+        const EngObj* o = eng_obj(textures[u]);
+        if (o && o->kind == OBJ_VIEW && o->alias) o = eng_obj(o->alias);
+        rsx_be_sampler_desc sd = samplers[u];
+        if (o && o->chain_ext && sd.mip_present && sd.max_lod < (float)(o->mips - 1u))
+            sd.max_lod = (float)(o->mips - 1u);
+        s_pending.samp[u] = eng_bound_sampler(u, &sd, eng_aniso_tex(textures[u]));
     }
 }
 static void eng_bind_vertex_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
@@ -6495,6 +6563,44 @@ static void eng_encode_records(u32 to)
             from.pResource = src->res; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; from.SubresourceIndex = 0;
             CALL(s_list, CopyTextureRegion, &to, 0, 0, 0, &from, NULL);
             break; }
+        case ENG_REC_MIP_TAIL: {
+            EngObj* dst = eng_owner(r->resolve_dst);
+            ID3D12PipelineState* pso = dst ? eng_mip_blit_pso(dst->fmt) : NULL;
+            if (!dst || !dst->res || !pso || r->up_sub == 0 || r->up_sub >= dst->mips) break;
+            if (!s_mip_srv) s_mip_srv = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, 0);
+            if (!s_mip_rtv) s_mip_rtv = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 256, 0);
+            if (!s_mip_srv || !s_mip_rtv) break;
+            res_transition(dst->res, &dst->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            bar_flush();
+            for (u32 m = r->up_sub; m < dst->mips; m++) {
+                const u32 mw = dst->w >> m ? dst->w >> m : 1u, mh = dst->h >> m ? dst->h >> m : 1u;
+                D3D12_RESOURCE_BARRIER b = {0};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition.pResource = dst->res;
+                b.Transition.Subresource = m;
+                b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                CALL(s_list, ResourceBarrier, 1, &b);
+                D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
+                sd.Format = dst->fmt;
+                sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sd.Texture2D.MostDetailedMip = m - 1u;
+                sd.Texture2D.MipLevels = 1;
+                const D3D12_CPU_DESCRIPTOR_HANDLE srv = cpu_handle(s_mip_srv, s_srv_step, 0);
+                CALL(s_dev, CreateShaderResourceView, dst->res, &sd, srv);
+                D3D12_RENDER_TARGET_VIEW_DESC rd = {0};
+                rd.Format = dst->fmt;
+                rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                rd.Texture2D.MipSlice = m;
+                const D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_handle(s_mip_rtv, s_rtv_step, s_mip_rtv_cur++ & 255u);
+                CALL(s_dev, CreateRenderTargetView, dst->res, &rd, rtv);
+                eng_fullscreen_pass(pso, rtv, mw, mh, srv);
+                b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                CALL(s_list, ResourceBarrier, 1, &b);
+            }
+            break; }
         case ENG_REC_DEPTH_RESOLVE: {
             EngObj* src = eng_owner(r->depth); EngObj* dst = eng_owner(r->resolve_dst);
             ID3D12PipelineState* pso = r->resolve_packed ? s_depth_pack_pso : s_depth_pso;
@@ -8099,6 +8205,7 @@ static const rsx_draw_backend s_engine_backend = {
 static void eng_release_variants(void)
 {
     eng_refresh_clear();
+    eng_mip_clear();
     for (u32 i = 0; i < s_bias_pso_n; i++) RELEASE(s_bias_pso[i].pso);
     s_bias_pso_n = s_ms_open_n = s_aa_obj = 0;
     s_ms_n = 1;
@@ -8116,7 +8223,8 @@ static void eng_release_device(void)
     RELEASE(s_plane); RELEASE(s_plane_dead); s_plane_dead_fence = 0; RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;
     RELEASE(s_overlay_hdr_pso); RELEASE(s_ovl); RELEASE(s_ovl_dead); s_ovl_dead_fence = 0; RELEASE(s_ovl_rtv); RELEASE(s_ovl_srv); s_ovl_w = s_ovl_h = 0; s_ovl_dirty = 0;
     RELEASE(s_depth_ms_pso); RELEASE(s_depth_pack_ms_pso); RELEASE(s_zcopy_ms_pso);
-    RELEASE(s_helper_vs_blob); RELEASE(s_helper_blit_blob);
+    RELEASE(s_helper_vs_blob); RELEASE(s_helper_blit_blob); RELEASE(s_helper_mip_blob);
+    eng_mip_clear(); RELEASE(s_mip_srv); RELEASE(s_mip_rtv); s_mip_rtv_cur = 0;
     RELEASE(s_snap_copy_ps); RELEASE(s_snap_copy_ms_ps); RELEASE(s_mv_ps);
     RELEASE(s_arb_list);
     for (u32 i = 0; i < ENG_ARB_RING; i++) {
