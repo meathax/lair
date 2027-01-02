@@ -65,6 +65,12 @@ The first visit to a level builds its shaders and can stutter.
 | Mount, drop, feed | Y (Triangle) | E |
 | Lock on or pick up | LB (L1) | Right mouse button |
 | Dash. With the stick to one side: dodge | RB (R1) | Q |
+| Tail slam (on the ground) | RB (R1) | Q |
+| Pull a tethered Warbeast down | RB (R1) or B (Circle) | Q or F |
+| Steer a skydive | Left stick | W A S D |
+| Finishing moves: answer the prompt | Left stick or D-pad, the way it shows | W A S D |
+| Rage, when the bar on the left is full | D-pad up | 1 or arrow up |
+| Dragon vision (marks objectives in red) | D-pad down | 2 or arrow down |
 | Half turn | Left stick pressed (L3) | X |
 | Camera behind the dragon: tap. Show the objective: hold | Right stick pressed (R3) | C |
 

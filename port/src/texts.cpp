@@ -63,7 +63,7 @@ static const Words k_english[] = {
     { DEMO "Tutorial_Text/MarsAttack_Tutorial", "Shake the left stick or tap " CIRCLE " to rip your target apart." },
     { DEMO "Tutorial_Text/Press_O_to_claw", "To claw attack enemy Press " CIRCLE "\nor flick the left stick aside and press " R1 "." },
     { DEMO "Tutorial_Text/Press_O_to_claw_enemy", "To claw attack enemy Press " CIRCLE "\nor flick the left stick aside and press " R1 "." },
-    { DEMO "Tutorial_Text/Snap_controller_when_on_ground", "Press " R1 " when on ground to\nlunge at the enemy" },
+    { DEMO "Tutorial_Text/Snap_controller_when_on_ground", "Press " R1 " when on ground to\nexecute tail slam" },
     { DEMO "Tutorial_Text/Tilt_controller_back_to_ascend", "Move the left stick \1 to ascend.", true },
     { DEMO "Tutorial_Text/Tilt_controller_forward_to_descend", "Move the left stick \2 to descend.", true },
     { DEMO "Tutorial_Text/Tilt_controller_right_to_bank_right", "Move the left stick to the right\nto bank right.", true },

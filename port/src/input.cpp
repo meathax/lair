@@ -226,6 +226,9 @@ static const Rule k_rules[] = {
     { "Turn180",               V_TURN },
     { "MarsAttack",            V_SHAKE },                 /* shake prompts: Circle or the left stick thrown from side to side */
     { "WaspStingAttack",       V_SHAKE },                 /* the same shake, held by the giant wasp */
+    /* Flown round a Warbeast on the tether, the game shows its dash prompt and waits for a flap or any jerk of the
+     * controller to pull the beast down (0019B0C8): every button that stands for one of those moves will do. */
+    { "SensorAnyGesture",      H_RB | V_DASH | V_SHAKE | V_TURN | V_DODGE_L | V_DODGE_R },
     { "DodgeLeft",             V_DODGE_L },
     { "DodgeRight",            V_DODGE_R },
     { "DodgeLeft_LockedOn",    V_DODGE_L },
@@ -233,9 +236,11 @@ static const Rule k_rules[] = {
     { "Hover",                 V_LAND },
     { "Land",                  V_LAND },
     /* The dragon on the ground keeps the game's own buttons; only what was done by moving the controller gets some: the
-     * lunge R1 (camera behind the dragon stays on L1, the other of its two), the tail spins the D-pad, the half turn L3. */
+     * tail slam R1 (camera behind the dragon stays on L1, the other of its two), the tail spins the D-pad, the half turn L3.
+     * The game asks for the lunge too but does nothing with the answer; the slam is tailAttackSensor (0031E900). */
     { "cameraGetBehind",       H_LB },
     { "lungeSensor",           V_DASH },
+    { "tailAttackSensor",      V_DASH },
     { "spinLeftAttack",        V_DODGE_L },
     { "spinRightAttack",       V_DODGE_R },
     { "turn180sensor",         V_TURN },
@@ -284,6 +289,7 @@ static void log_bindings(uint32_t obj, uint32_t nodes, uint32_t count)
 
 #ifdef LAIR_DEV
 void func_00024F44(ppu_context* ctx);
+void func_001A9F4C(ppu_context* ctx);
 #endif
 /* func_0032F570(bindings, dt): evaluate one context's actions. bindings: +10 frames during which new presses are ignored
  * (a button held across a change of context), +14 nodes, +18 count. Node, 0x50 bytes: +0 kind (1 button, 2 stick,
@@ -320,6 +326,12 @@ void func_0032F570(ppu_context* ctx)
                 fprintf(stderr, "[win] game %08X level %.64s\n", game, (const char*)vm_base + game + 0x97);
                 won = win; mission = 0;
             }
+        }
+        /* "skydive 1" (then 2...): the game's own start of a skydive, which only level scripts ask for (scripts/skydive.py) */
+        static int dived = 0; const int dive = (int)TUNE("skydive", 0); const uint32_t flying = count == 119 ? lair_flight_controller() : 0;
+        if (dive > dived && flying && !g_r32(flying + 0xE38)) {
+            GuestCall h(ctx); h.gpr[1] -= 0x800; h.gpr[3] = flying; func_001A9F4C(&h); dived = dive;
+            fprintf(stderr, "[skydive] state %u\n", g_r32(flying + 0xE38));
         }
     }
 #endif
@@ -473,4 +485,10 @@ void func_00355C70(ppu_context* ctx)
     }
     if (!fly) lair_camera_steer(&turn, &pitch);
     g_wf(in + 0x2D4, turn); g_wf(in + 0x2C8, pitch);
+    /* Two places read the tilt and the shaking of the controller themselves, with nothing for a pad without the sensor:
+     * in a skydive (+E38 = 2, cPunch_actn_plForceSkydive) the tilt steers the fall (001A97C4), and the view shakes with the
+     * controller while the dragon tears at a beast (+CCC = 5, 001A35D8). The left stick does both. Elsewhere the tilt
+     * stays 0: the game's camera would take it off the right stick. */
+    if (g_r32(ctl + 0xE38) == 2) { g_wf(in + 0x2E0, turn); g_wf(in + 0x2EC, pitch); }
+    if (grip == 5) { HostPad h; lair_host_pad_peek(&h); if (!away(h)) { g_wf(in + 0x358, h.lx); g_wf(in + 0x364, h.ly); } }
 }
