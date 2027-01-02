@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Lair VERSION 1.0.1 LANGUAGES C CXX DESCRIPTION "Lair (PS3, BCUS98112) recompiled for Windows")
+project(Lair VERSION 1.0.2 LANGUAGES C CXX DESCRIPTION "Lair (PS3, BCUS98112) recompiled for Windows")
 # The game's code is NOT in this folder. tools/lift_ppu.py and lift_spu.py make it from your own disc into LIFT_DIR
 # (ppu/ and spu_mix/); see README.md. Only this project's own source and the MIT ps3recomp-ce runtime (sdk/) live here.
 

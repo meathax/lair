@@ -4,8 +4,8 @@
 101 ICON "lair.ico"                 // (the renderer's window asks for number 101)
 
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,0,2,0
+PRODUCTVERSION 1,0,2,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -16,8 +16,8 @@ BEGIN
             VALUE "FileDescription", "Lair"
             VALUE "ProductName", "Lair PC port"
             VALUE "OriginalFilename", "Lair.exe"
-            VALUE "FileVersion", "1.0.1"
-            VALUE "ProductVersion", "1.0.1"
+            VALUE "FileVersion", "1.0.2"
+            VALUE "ProductVersion", "1.0.2"
         END
     END
     BLOCK "VarFileInfo"
